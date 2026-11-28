@@ -20,7 +20,7 @@ impl Render for ChessView {
                     .w(px(CHESS_BOARD_WIDTH as f32))
                     .h(px(CHESS_BOARD_HEIGHT as f32))
                     // 1. 棋盘底图
-                    .child(img("board.jpg").absolute().inset_0().size_full())
+                    .child(self.render_marble_board())
                     // 2. 所有静止棋子
                     .children(self.render_all_pieces(flipped))
                     // 3. 上一步高亮圈（叠在棋盘与棋子外缘，确保起点和终点均可见）
@@ -141,6 +141,282 @@ impl ChessView {
         let y = fy + (ty - fy) * t;
 
         Some(Self::build_piece_element(x, y, anim.mv.chess))
+    }
+
+    /// 计算第 row 行、第 col 列交叉点的精确中心坐标（与 cell_top_left 完全对齐）
+    fn grid_center(row: i32, col: i32) -> (f32, f32) {
+        let (x, y) = cell_top_left(Position::new(row, col));
+        let half = CHESS_SIZE as f32 * 0.5;
+        (x + half, y + half)
+    }
+
+    /// 渲染立体深墨绿黑金大理石棋盘（底板 + 浅玉/淡金石纹 + 抛光反光 + 暗金阴刻线 + 楚河汉界）
+    fn render_marble_board(&self) -> Div {
+        let bw = CHESS_BOARD_WIDTH as f32;
+        let bh = CHESS_BOARD_HEIGHT as f32;
+        let (_, r4_y) = Self::grid_center(4, 0);
+        let (_, r5_y) = Self::grid_center(5, 0);
+        let river_top = r4_y;
+        let river_h = r5_y - r4_y;
+
+        div()
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            // 1. 深墨绿大理石石板底色
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(rgb(0x222c27), 0.0),
+                linear_color_stop(rgb(0x141b17), 1.0),
+            ))
+            // 石板边缘打磨倒角内阴影（适配深色石材的克制微光 + 深邃暗边）
+            .shadow(vec![
+                BoxShadow {
+                    color: rgba(0xdbe8e024).into(),
+                    offset: point(px(2.0), px(2.0)),
+                    blur_radius: px(4.0),
+                    spread_radius: px(0.0),
+                    inset: true,
+                },
+                BoxShadow {
+                    color: rgba(0x000000aa).into(),
+                    offset: point(px(-3.0), px(-3.0)),
+                    blur_radius: px(6.0),
+                    spread_radius: px(0.0),
+                    inset: true,
+                },
+            ])
+            // 2. Canvas：浅玉灰白 & 淡金天然石纹 + 暗金阴刻棋盘线条
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let ox = bounds.origin.x;
+                        let oy = bounds.origin.y;
+                        let p = |x: f32, y: f32| point(ox + px(x), oy + px(y));
+
+                        // -------- A. 天然大理石矿物纹脉（浅玉灰白 + 淡金色） --------
+                        let veins: &[(f32, Hsla, &[(f32, f32, f32, f32)])] = &[
+                            // 浅玉灰白粗石云暗脉
+                            (
+                                18.0,
+                                rgba(0xdbe8e016).into(),
+                                &[
+                                    (0.05, 0.22, 0.35, 0.14),
+                                    (0.35, 0.14, 0.72, 0.32),
+                                    (0.72, 0.32, 0.98, 0.24),
+                                ],
+                            ),
+                            (
+                                14.0,
+                                rgba(0xdbe8e016).into(),
+                                &[
+                                    (-0.02, 0.78, 0.28, 0.66),
+                                    (0.28, 0.66, 0.68, 0.84),
+                                    (0.68, 0.84, 1.02, 0.70),
+                                ],
+                            ),
+                            // 浅玉灰白中等主脉
+                            (
+                                3.2,
+                                rgba(0xdbe8e016).into(),
+                                &[
+                                    (0.00, 0.18, 0.22, 0.28),
+                                    (0.22, 0.28, 0.56, 0.16),
+                                    (0.56, 0.16, 0.85, 0.38),
+                                    (0.85, 0.38, 1.02, 0.30),
+                                ],
+                            ),
+                            (
+                                2.4,
+                                rgba(0xdbe8e016).into(),
+                                &[
+                                    (0.12, 0.98, 0.34, 0.74),
+                                    (0.34, 0.74, 0.62, 0.56),
+                                    (0.62, 0.56, 0.96, 0.42),
+                                ],
+                            ),
+                            (
+                                1.8,
+                                rgba(0xdbe8e016).into(),
+                                &[
+                                    (0.00, 0.52, 0.28, 0.46),
+                                    (0.28, 0.46, 0.50, 0.62),
+                                    (0.50, 0.62, 0.88, 0.50),
+                                ],
+                            ),
+                            // 淡金色矿物分支金丝
+                            (
+                                1.1,
+                                rgba(0xd4af3726).into(),
+                                &[
+                                    (0.18, 0.26, 0.36, 0.38),
+                                    (0.36, 0.38, 0.60, 0.44),
+                                    (0.60, 0.44, 0.76, 0.60),
+                                ],
+                            ),
+                            (
+                                0.9,
+                                rgba(0xd4af3726).into(),
+                                &[
+                                    (0.42, 0.02, 0.54, 0.24),
+                                    (0.54, 0.24, 0.74, 0.34),
+                                    (0.74, 0.34, 0.98, 0.18),
+                                ],
+                            ),
+                        ];
+
+                        for &(width, color, segs) in veins {
+                            let mut pb = PathBuilder::stroke(px(width));
+                            if let Some(&(sx, sy, _, _)) = segs.first() {
+                                pb.move_to(p(sx * bw, sy * bh));
+                                for &(x0, y0, x1, y1) in segs {
+                                    let mx = (x0 + x1) * 0.5 + 0.04;
+                                    let my = (y0 + y1) * 0.5 - 0.04;
+                                    pb.curve_to(p(x1 * bw, y1 * bh), p(mx * bw, my * bh));
+                                }
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, color);
+                                }
+                            }
+                        }
+
+                        // -------- B. 阴刻暗金棋盘线（先画深黑刻槽阴影，再画暗金主线） --------
+                        let mut draw_grid_pass =
+                            |dx: f32, dy: f32, line_color: Hsla, outer_w: f32, inner_w: f32| {
+                                let pt = |x: f32, y: f32| p(x + dx, y + dy);
+                                let (x0, y0) = Self::grid_center(0, 0);
+                                let (x8, y9) = Self::grid_center(9, 8);
+                                let (_, y4) = Self::grid_center(4, 0);
+                                let (_, y5) = Self::grid_center(5, 0);
+
+                                // 1. 粗外边框
+                                let pad = 5.0;
+                                let mut frame = PathBuilder::stroke(px(outer_w));
+                                frame.move_to(pt(x0 - pad, y0 - pad));
+                                frame.line_to(pt(x8 + pad, y0 - pad));
+                                frame.line_to(pt(x8 + pad, y9 + pad));
+                                frame.line_to(pt(x0 - pad, y9 + pad));
+                                frame.line_to(pt(x0 - pad, y0 - pad));
+                                if let Ok(path) = frame.build() {
+                                    window.paint_path(path, line_color);
+                                }
+
+                                // 2. 网格线 + 九宫斜线 + 花星
+                                let mut pb = PathBuilder::stroke(px(inner_w));
+
+                                // 10 条横线
+                                for r in 0..10 {
+                                    let (_, ry) = Self::grid_center(r, 0);
+                                    pb.move_to(pt(x0, ry));
+                                    pb.line_to(pt(x8, ry));
+                                }
+
+                                // 9 条竖线
+                                for c in 0..9 {
+                                    let (cx, _) = Self::grid_center(0, c);
+                                    if c == 0 || c == 8 {
+                                        pb.move_to(pt(cx, y0));
+                                        pb.line_to(pt(cx, y9));
+                                    } else {
+                                        pb.move_to(pt(cx, y0));
+                                        pb.line_to(pt(cx, y4));
+                                        pb.move_to(pt(cx, y5));
+                                        pb.line_to(pt(cx, y9));
+                                    }
+                                }
+
+                                // 上下九宫格斜线
+                                let (p3_0x, p3_0y) = Self::grid_center(0, 3);
+                                let (p5_2x, p5_2y) = Self::grid_center(2, 5);
+                                let (p5_0x, p5_0y) = Self::grid_center(0, 5);
+                                let (p3_2x, p3_2y) = Self::grid_center(2, 3);
+                                pb.move_to(pt(p3_0x, p3_0y));
+                                pb.line_to(pt(p5_2x, p5_2y));
+                                pb.move_to(pt(p5_0x, p5_0y));
+                                pb.line_to(pt(p3_2x, p3_2y));
+
+                                let (p3_7x, p3_7y) = Self::grid_center(7, 3);
+                                let (p5_9x, p5_9y) = Self::grid_center(9, 5);
+                                let (p5_7x, p5_7y) = Self::grid_center(7, 5);
+                                let (p3_9x, p3_9y) = Self::grid_center(9, 3);
+                                pb.move_to(pt(p3_7x, p3_7y));
+                                pb.line_to(pt(p5_9x, p5_9y));
+                                pb.move_to(pt(p5_7x, p5_7y));
+                                pb.line_to(pt(p3_9x, p3_9y));
+
+                                // 14 个炮位 & 兵位直角花星
+                                let marks = [
+                                    (2, 1), (2, 7), (7, 1), (7, 7),
+                                    (3, 0), (3, 2), (3, 4), (3, 6), (3, 8),
+                                    (6, 0), (6, 2), (6, 4), (6, 6), (6, 8),
+                                ];
+                                let gap = 4.0;
+                                let arm = 8.0;
+                                for (r, c) in marks {
+                                    let (mx, my) = Self::grid_center(r, c);
+                                    if c > 0 {
+                                        pb.move_to(pt(mx - gap - arm, my - gap));
+                                        pb.line_to(pt(mx - gap, my - gap));
+                                        pb.line_to(pt(mx - gap, my - gap - arm));
+
+                                        pb.move_to(pt(mx - gap - arm, my + gap));
+                                        pb.line_to(pt(mx - gap, my + gap));
+                                        pb.line_to(pt(mx - gap, my + gap + arm));
+                                    }
+                                    if c < 8 {
+                                        pb.move_to(pt(mx + gap + arm, my - gap));
+                                        pb.line_to(pt(mx + gap, my - gap));
+                                        pb.line_to(pt(mx + gap, my - gap - arm));
+
+                                        pb.move_to(pt(mx + gap + arm, my + gap));
+                                        pb.line_to(pt(mx + gap, my + gap));
+                                        pb.line_to(pt(mx + gap, my + gap + arm));
+                                    }
+                                }
+
+                                if let Ok(path) = pb.build() {
+                                    window.paint_path(path, line_color);
+                                }
+                            };
+
+                        // 深黑刻槽阴影边（向右下偏 0.8px）
+                        draw_grid_pass(0.8, 0.8, rgba(0x00000088).into(), 2.6, 1.3);
+                        // 暗金主刻线
+                        draw_grid_pass(0.0, 0.0, rgba(0xc8a44ad9).into(), 2.6, 1.3);
+                    },
+                )
+                .size_full(),
+            )
+            // 3. 暗金「楚河」「漢界」
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(river_top))
+                    .w_full()
+                    .h(px(river_h))
+                    .flex()
+                    .items_center()
+                    .justify_around()
+                    .px(px(54.0))
+                    .text_size(px(26.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgba(0xc8a44ad9))
+                    .child("楚  河")
+                    .child("漢  界"),
+            )
+            // 4. 抛光石材斜向玻璃镜面微高光
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(linear_gradient(
+                        120.0,
+                        linear_color_stop(rgba(0xffffff18), 0.0),
+                        linear_color_stop(rgba(0xffffff00), 0.55),
+                    )),
+            )
     }
 
     fn build_piece_element(x: f32, y: f32, chess: Chess) -> Div {
