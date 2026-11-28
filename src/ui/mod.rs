@@ -1,271 +1,334 @@
+mod sound;
 mod anim;
 mod game;
 mod render;
 
+use sound::SoundEngine;
+
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
+
 use engine::{
-    board::{BOARD_HEIGHT, BOARD_WIDTH, Board, GameResult, Move, Player, Position},
+    board::{Board, GameResult, Move, Player, Position},
     engine::UCCIEngine,
     search::SearchState,
 };
-use fltk::{
-    app,
-    button::Button,
-    enums::*,
-    frame::Frame,
-    group::*,
-    image::{JpegImage, SharedImage},
-    prelude::*,
-    window::*,
-};
-use std::sync::{Arc, Mutex};
+use gpui::*;
 
 pub const CHESS_SIZE: usize = 57;
 pub const CHESS_BOARD_WIDTH: i32 = 521;
 pub const CHESS_BOARD_HEIGHT: i32 = 577;
+pub const ANIM_DURATION: Duration = Duration::from_millis(180);
 
-#[derive(Debug, Clone, Copy)]
-pub enum Message {
-    Click(i32, i32),
-    Undo,
-    AIMove(Move),
-    NewGame(Player),
-    AnimTick,
+/// 嵌入式资源源：将 resources/board.jpg 编译进二进制
+pub struct ChessAssets;
+
+impl AssetSource for ChessAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        match path {
+            "board.jpg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../resources/board.jpg"
+            )))),
+            _ => Ok(None),
+        }
+    }
+
+    fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(vec!["board.jpg".into()])
+    }
 }
 
 pub struct AnimState {
     pub mv: Move,
     pub progress: f64,
+    pub started_at: Instant,
+    pub frame_scheduled: bool,
 }
 
-pub struct ChessApp {
+pub struct ChessView {
     pub game: Board,
     pub ui_search: SearchState,
     pub engine: UCCIEngine,
-    pub ai_thinking: Arc<Mutex<bool>>,
-    pub human_side: Arc<Mutex<Player>>,
-    pub sender: app::Sender<Message>,
-    pub receiver: app::Receiver<Message>,
-    pub board_frame: Frame,
-    pub status_label: Frame,
-    pub cap_red_label: Frame,
-    pub cap_black_label: Frame,
+    pub ai_thinking: bool,
+    pub human_side: Player,
     pub anim: Option<AnimState>,
-    pub board_img: SharedImage,
-    /// 对局结果：None 表示进行中，Some 表示已分胜负
     pub game_over: Option<GameResult>,
+    /// 提示信息（如重复着法警告）
+    pub notice: Option<String>,
+    /// 将军提示
+    pub check_notice: Option<String>,
+    /// 对局代次编号，防止重置/悔棋后旧后台搜索结果串入新局
+    pub game_epoch: u64,
+    pub sound: SoundEngine,
+    pub in_check: bool,
 }
 
-pub fn cell_top_left(pos: Position) -> (i32, i32) {
+/// 严格沿用原版坐标系偏移，确保棋子落在 board.jpg 的交叉点上
+pub fn cell_top_left(pos: Position) -> (f32, f32) {
     let x = (pos.col + 1) * CHESS_SIZE as i32 - CHESS_SIZE as i32 / 2 - 24;
     let y = (pos.row + 1) * CHESS_SIZE as i32 - CHESS_SIZE as i32 / 2 - 24;
-    (x, y)
+    (x as f32, y as f32)
 }
 
-impl ChessApp {
-    fn new(game: Board, engine: UCCIEngine) -> Self {
-        let (s, r) = app::channel::<Message>();
-        let ai_thinking = Arc::new(Mutex::new(false));
-        let human_side = Arc::new(Mutex::new(Player::Red));
-
-        let board_img_data = include_bytes!("../../resources/board.jpg");
-        let board_img =
-            SharedImage::from_image(&JpegImage::from_data(board_img_data).unwrap()).unwrap();
-
-        let mut top_window = Window::new(
-            100,
-            100,
-            CHESS_BOARD_WIDTH + 160,
-            CHESS_BOARD_HEIGHT + 2,
-            "中国象棋 - 极美版",
-        );
-
-        let mut main_flex = Flex::default_fill().with_type(FlexType::Row);
-
-        let mut board_frame = Frame::default().with_size(CHESS_BOARD_WIDTH, CHESS_BOARD_HEIGHT);
-        main_flex.fixed(&board_frame, CHESS_BOARD_WIDTH);
-
-        let mut sidebar = Pack::default().with_type(PackType::Vertical);
-        sidebar.set_spacing(8);
-
-        Frame::default().with_size(140, 10);
-
-        let mut status_label = Frame::default()
-            .with_size(140, 45)
-            .with_label("等待开始...");
-        status_label.set_label_size(16);
-        status_label.set_label_color(Color::from_rgb(50, 50, 50));
-        status_label.set_label_font(Font::HelveticaBoldItalic);
-
-        Frame::default().with_size(140, 2);
-
-        let mut cap_header = Frame::default()
-            .with_size(140, 16)
-            .with_label("被吃棋子:");
-        cap_header.set_label_size(12);
-        cap_header.set_label_color(Color::from_rgb(100, 100, 100));
-        cap_header.set_label_font(Font::HelveticaBold);
-
-        let mut cap_red_label = Frame::default().with_size(140, 20);
-        cap_red_label.set_label_size(12);
-        cap_red_label.set_label_color(Color::from_rgb(180, 40, 40));
-        cap_red_label.set_label_font(Font::Helvetica);
-
-        let mut cap_black_label = Frame::default().with_size(140, 20);
-        cap_black_label.set_label_size(12);
-        cap_black_label.set_label_color(Color::from_rgb(40, 60, 180));
-        cap_black_label.set_label_font(Font::Helvetica);
-
-        Frame::default().with_size(140, 4);
-
-        let mut side_btn = Button::default()
-            .with_size(120, 40)
-            .with_label("执红 (先手)");
-        side_btn.set_color(Color::from_rgb(245, 245, 245));
-        side_btn.set_frame(FrameType::RoundedBox);
-        side_btn.set_label_size(14);
-        side_btn.set_callback({
-            let s = s.clone();
-            let h = human_side.clone();
-            move |b| {
-                let mut side_lock = h.lock().unwrap();
-                *side_lock = side_lock.next();
-                let side = *side_lock;
-                b.set_label(if side == Player::Red {
-                    "执红 (先手)"
-                } else {
-                    "执黑 (后手)"
-                });
-                s.send(Message::NewGame(side));
-            }
-        });
-
-        let mut restart_button = Button::default()
-            .with_size(120, 40)
-            .with_label("重新开始");
-        restart_button.set_color(Color::from_rgb(220, 230, 255));
-        restart_button.set_frame(FrameType::RoundedBox);
-        restart_button.set_label_size(14);
-        restart_button.set_callback({
-            let s = s.clone();
-            let h = human_side.clone();
-            move |_| {
-                let side = *h.lock().unwrap();
-                s.send(Message::NewGame(side));
-            }
-        });
-
-        let mut undo_button = Button::default()
-            .with_size(120, 40)
-            .with_label("悔棋回手");
-        undo_button.set_color(Color::from_rgb(255, 235, 235));
-        undo_button.set_frame(FrameType::RoundedBox);
-        undo_button.set_label_size(14);
-        undo_button.set_callback({
-            let s = s.clone();
-            move |_| s.send(Message::Undo)
-        });
-
-        sidebar.end();
-        main_flex.end();
-        top_window.end();
-        top_window.show();
-
-        board_frame.handle({
-            let s = s.clone();
-            let h = human_side.clone();
-            move |_, event| {
-                if let Event::Push = event {
-                    let (click_x, click_y) = app::event_coords();
-                    let (mut x, mut y) =
-                        (click_x / CHESS_SIZE as i32, click_y / CHESS_SIZE as i32);
-                    if *h.lock().unwrap() == Player::Black {
-                        x = BOARD_WIDTH - 1 - x;
-                        y = BOARD_HEIGHT - 1 - y;
-                    }
-                    s.send(Message::Click(x, y));
-                    return true;
-                }
-                false
-            }
-        });
-
+impl ChessView {
+    pub fn new(game: Board, engine: UCCIEngine) -> Self {
         Self {
             game,
             ui_search: SearchState::new(),
             engine,
-            ai_thinking,
-            human_side,
-            sender: s,
-            receiver: r,
-            board_frame,
-            status_label,
-            cap_red_label,
-            cap_black_label,
+            ai_thinking: false,
+            human_side: Player::Red,
             anim: None,
-            board_img,
             game_over: None,
+            notice: None,
+            check_notice: None,
+            game_epoch: 0,
+            sound: SoundEngine::new(),
+            in_check: false,
         }
     }
 
-    fn run(&mut self) {
-        self.redraw();
-        while app::wait() {
-            if let Some(msg) = self.receiver.recv() {
-                match msg {
-                    Message::Click(x, y) => self.handle_click(x, y),
-                    Message::AIMove(ai_move) => {
-                        if self.game.is_move_legal(&ai_move) {
-                            self.start_anim(ai_move);
-                        }
-                    }
-                    Message::AnimTick => {
-                        if let Some(ref mut anim) = self.anim {
-                            anim.progress += 1.0 / 12.0;
-                            if anim.progress >= 1.0 {
-                                self.finalize_anim();
-                            } else {
-                                self.schedule_anim_tick();
-                                self.redraw();
-                            }
-                        }
-                    }
-                    Message::Undo => {
-                        if self.anim.is_some() {
-                            continue;
-                        }
-                        let side = *self.human_side.lock().unwrap();
-                        if self.game.turn == side {
-                            if let Some(ai_move) = self.ui_search.move_history.last().cloned() {
-                                self.ui_search.pop_move(&mut self.game, &ai_move);
-                            }
-                            if let Some(player_move) = self.ui_search.move_history.last().cloned() {
-                                self.ui_search.pop_move(&mut self.game, &player_move);
-                            }
-                            self.game.select_pos = Position { row: -1, col: -1 };
-                            self.game_over = None;
-                            self.redraw();
-                        }
-                    }
-                    Message::NewGame(side) => {
-                        self.game = Board::init();
-                        self.ui_search = SearchState::new();
-                        *self.human_side.lock().unwrap() = side;
-                        self.anim = None;
-                        self.game_over = None;
-                        self.redraw();
-                        app::flush();
-                        if side == Player::Black {
-                            self.trigger_ai();
-                        }
-                    }
-                }
+    pub fn toggle_side(&mut self, cx: &mut Context<Self>) {
+        let next_side = self.human_side.next();
+        self.new_game(next_side, cx);
+    }
+
+    pub fn new_game(&mut self, side: Player, cx: &mut Context<Self>) {
+        self.game_epoch += 1;
+        self.game = Board::init();
+        self.ui_search = SearchState::new();
+        self.human_side = side;
+        self.ai_thinking = false;
+        self.anim = None;
+        self.game_over = None;
+        self.notice = None;
+        self.check_notice = None;
+        cx.notify();
+
+        if side == Player::Black {
+            self.trigger_ai(cx);
+        }
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.anim.is_some() || self.ai_thinking {
+            return;
+        }
+        if self.game.turn == self.human_side {
+            if let Some(ai_move) = self.ui_search.move_history.last().cloned() {
+                self.ui_search.pop_move(&mut self.game, &ai_move);
             }
+            if let Some(player_move) = self.ui_search.move_history.last().cloned() {
+                self.ui_search.pop_move(&mut self.game, &player_move);
+            }
+            self.game.select_pos = Position { row: -1, col: -1 };
+            self.game_over = None;
+            self.check_notice = None;
+            self.in_check = self.game.is_checked(self.game.turn);
+            cx.notify();
         }
     }
-}
 
-pub fn ui(game: Board, engine: UCCIEngine) -> anyhow::Result<()> {
-    let mut chess_app = ChessApp::new(game, engine);
-    chess_app.run();
-    Ok(())
+    pub fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let status_text = if let Some(result) = self.game_over {
+            match result {
+                GameResult::RedWin => "红方胜！".to_string(),
+                GameResult::BlackWin => "黑方胜！".to_string(),
+            }
+        } else if self.in_check {
+            "将军！".to_string()
+        } else if self.ai_thinking {
+            "AI 思考中...".to_string()
+        } else {
+            let turn_str = if self.game.turn == Player::Red {
+                "红方走"
+            } else {
+                "黑方走"
+            };
+            format!("轮到: {}", turn_str)
+        };
+
+        let (red_lost, black_lost) = self.captured_summary();
+        let side_label = if self.human_side == Player::Red {
+            "执红 (先手)"
+        } else {
+            "执黑 (后手)"
+        };
+
+        div()
+            .w(px(180.0))
+            .h_full()
+            .bg(rgb(0xf4f4f6))
+            .border_l_1()
+            .border_color(rgb(0xdcdce0))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .h(px(44.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0x323232))
+                    .child(status_text),
+            )
+            .child(match &self.check_notice {
+                Some(text) => div()
+                    .h(px(36.0))
+                    .rounded_md()
+                    .bg(rgb(0xffe8e8))
+                    .border_1()
+                    .border_color(rgb(0xe07070))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(18.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xc02020))
+                    .child(text.clone()),
+                None => div().h(px(0.0)).w_full(),
+            })
+            .child(match &self.notice {
+                Some(text) => div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0xfff3cd))
+                    .border_1()
+                    .border_color(rgb(0xe0b800))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x8a6100))
+                            .child("提示"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x6b4e00))
+                            .child(text.clone()),
+                    ),
+                None => div().h(px(0.0)).w_full(),
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(0xe5e5ea))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0x646464))
+                            .child("被吃棋子:"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0xb42828))
+                            .child(format!("红: {}", red_lost)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(0x283cb4))
+                            .child(format!("黑: {}", black_lost)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-side")
+                    .h(px(40.0))
+                    .rounded_md()
+                    .bg(rgb(0xf5f5f5))
+                    .border_1()
+                    .border_color(rgb(0xd0d0d5))
+                    .hover(|s| s.bg(rgb(0xeaeaf0)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .text_color(rgb(0x222222))
+                    .child(side_label)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_side(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("btn-restart")
+                    .h(px(40.0))
+                    .rounded_md()
+                    .bg(rgb(0xdce6ff))
+                    .border_1()
+                    .border_color(rgb(0xb8c8f0))
+                    .hover(|s| s.bg(rgb(0xc8d8ff)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .text_color(rgb(0x222222))
+                    .child("重新开始")
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        let side = this.human_side;
+                        this.new_game(side, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("btn-undo")
+                    .h(px(40.0))
+                    .rounded_md()
+                    .bg(rgb(0xffebeb))
+                    .border_1()
+                    .border_color(rgb(0xf0c8c8))
+                    .hover(|s| s.bg(rgb(0xffd8d8)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(14.0))
+                    .text_color(rgb(0x222222))
+                    .child("悔棋回手")
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.undo(cx);
+                    })),
+            )
+            .child(
+              div()
+                  .id("btn-sound")
+                  .h(px(36.0))
+                  .rounded_md()
+                  .bg(rgb(0xeeeeee))
+                  .border_1()
+                  .border_color(rgb(0xd0d0d5))
+                  .hover(|s| s.bg(rgb(0xe2e2e8)))
+                  .cursor_pointer()
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .text_size(px(13.0))
+                  .text_color(rgb(0x333333))
+                  .child(if self.sound.muted { "音效: 关" } else { "音效: 开" })
+                  .on_click(cx.listener(|this, _ev, _window, cx| {
+                      this.sound.muted = !this.sound.muted;
+                      cx.notify();
+                  })),
+          )
+    }
 }

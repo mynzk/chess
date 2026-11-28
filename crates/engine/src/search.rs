@@ -9,6 +9,7 @@
 
 use crate::board::{Board, Chess, Move};
 use crate::constant::{MAX, MAX_DEPTH, MIN, RECORD_SIZE};
+use crate::rules::{MAX_MOVE_REPEAT, count_repeat, is_same_move};
 
 /// 置换表记录的类型标志
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -52,6 +53,8 @@ pub struct SearchState {
     /// 历史启发表：记录每个走法的历史得分
     /// 索引：from_square_index * 90 + to_square_index
     pub history_table: Vec<i32>,
+    /// 根节点禁止的走法：强制变着时用（同一走法重复达阈值后不得再走）
+    pub forbidden_move: Option<Move>,
 }
 
 impl SearchState {
@@ -68,6 +71,7 @@ impl SearchState {
             distance: 0,
             killer_table: vec![[None, None]; MAX_DEPTH as usize],
             history_table: vec![0; 90 * 90],
+            forbidden_move: None,
         }
     }
 
@@ -83,6 +87,7 @@ impl SearchState {
         self.distance = 0;
         self.killer_table = vec![[None, None]; MAX_DEPTH as usize];
         self.history_table = vec![0; 90 * 90];
+        self.forbidden_move = None;
     }
 
     pub fn push_move(&mut self, board: &mut Board, m: &Move) {
@@ -258,6 +263,17 @@ impl SearchState {
         self.alpha_beta_pvs_internal(board, depth, alpha, beta, true)
     }
 
+    /// 仅在根节点禁走指定着法（强制变着），深层搜索不受影响
+    fn is_forbidden_at_root(&self, mv: &Move) -> bool {
+        if self.distance != 0 {
+            return false;
+        }
+        match &self.forbidden_move {
+            Some(fm) => fm.from == mv.from && fm.to == mv.to && fm.player == mv.player,
+            None => false,
+        }
+    }
+
     fn alpha_beta_pvs_internal(
         &mut self,
         board: &mut Board,
@@ -295,7 +311,7 @@ impl SearchState {
 
         let mut hash_move_searched = false;
         if let Some(hm) = hash_move.as_ref() {
-            if board.is_valid_move(hm) {
+            if board.is_valid_move(hm) && !self.is_forbidden_at_root(hm) {
                 self.push_move(board, hm);
                 if !board.is_checked(board.turn.next()) {
                     hash_move_searched = true;
@@ -327,6 +343,9 @@ impl SearchState {
         let mut best_value = if best_move.is_some() && alpha > MIN { alpha } else { MIN };
 
         for m in moves {
+            if self.is_forbidden_at_root(&m) {
+                continue;
+            }
             if hash_move_searched {
                 if let Some(hm) = hash_move.as_ref() {
                     if &m == hm {
@@ -492,5 +511,86 @@ impl SearchState {
 
     fn null_move_okay(&self, board: &Board) -> bool {
         board.get_player_score(board.turn) > 200
+    }
+
+    /// 搜索并选出一个未达重复阈值的着法。
+    /// 同一着法在 history 中出现达到 MAX_MOVE_REPEAT 次后必须变着：
+    /// 将被选中的着法禁掉后重新搜索，最多重试 3 次，仍无解则退回任意合法着法。
+    pub fn search_avoiding_repetition(&mut self, board: &mut Board, depth: i32, history: &[Move]) -> Option<Move> {
+        let mut forbidden: Option<Move> = None;
+        for _ in 0..3 {
+            self.forbidden_move = forbidden;
+            let (_value, mv) = self.iterative_deepening(board, depth);
+            match mv {
+                Some(mv) if count_repeat(history, &mv) < MAX_MOVE_REPEAT => {
+                    self.forbidden_move = None;
+                    return Some(mv);
+                }
+                Some(mv) => forbidden = Some(mv),
+                None => break,
+            }
+        }
+
+        self.forbidden_move = None;
+        let mut candidates: Vec<Move> = board
+            .generate_move(false)
+            .into_iter()
+            .filter(|m| board.is_move_legal(m))
+            .filter(|m| {
+                forbidden
+                    .as_ref()
+                    .is_none_or(|f| !is_same_move(f, m))
+            })
+            .collect();
+        candidates.sort_by_key(|m| -(m.capture.material_value() * 10 - m.chess.material_value()));
+        candidates.into_iter().next()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::board::Board;
+    use crate::constant::{MAX, MIN};
+    use crate::rules::MAX_MOVE_REPEAT;
+    use crate::search::SearchState;
+
+    #[test]
+    fn search_avoids_moves_that_reached_the_repeat_threshold() {
+        let mut board = Board::init();
+        let mut state = SearchState::new();
+
+        let repeated = board
+            .generate_move(false)
+            .into_iter()
+            .find(|m| board.is_move_legal(m))
+            .expect("开局应有合法着法");
+        let history = vec![repeated; MAX_MOVE_REPEAT as usize];
+
+        let chosen = state
+            .search_avoiding_repetition(&mut board, 4, &history)
+            .expect("应能选出着法");
+        assert!(
+            !(chosen.from == repeated.from && chosen.to == repeated.to),
+            "已达重复阈值的着法不应被选中"
+        );
+    }
+
+    #[test]
+    fn forbidden_move_is_not_selected_at_root() {
+        let mut board = Board::init();
+        let mut state = SearchState::new();
+
+        let moves = board.generate_move(false);
+        assert!(!moves.is_empty());
+        let forbidden = moves[0].clone();
+
+        state.forbidden_move = Some(forbidden.clone());
+        let (_value, best) = state.alpha_beta_pvs(&mut board, 4, MIN, MAX);
+
+        let best = best.expect("应能找到最佳走法");
+        assert!(
+            !(best.from == forbidden.from && best.to == forbidden.to),
+            "被禁止的着法不应出现在根节点最佳走法中"
+        );
     }
 }

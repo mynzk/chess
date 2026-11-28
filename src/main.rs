@@ -1,4 +1,5 @@
 use engine::{board, engine::UCCIEngine};
+use gpui::*;
 
 mod ui;
 
@@ -6,9 +7,31 @@ mod ui;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> anyhow::Result<()> {
-    let game: board::Board = board::Board::init();
+    let game = board::Board::init();
     let engine = UCCIEngine::new(Some(engine::book_data()));
 
-    ui::ui(game, engine)?;
+    gpui_platform::application()
+        .with_assets(ui::ChessAssets)
+        .run(move |cx: &mut App| {
+            let win_w = ui::CHESS_BOARD_WIDTH as f32 + 180.0;
+            let win_h = ui::CHESS_BOARD_HEIGHT as f32;
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("中国象棋 - GPUI 版".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |_window, cx| cx.new(|_cx| ui::ChessView::new(game, engine)),
+            )
+            .expect("Failed to open window");
+
+            cx.activate(true);
+        });
+
     Ok(())
 }

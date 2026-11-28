@@ -8,36 +8,34 @@
  * - Player 表示当前轮到的玩家（Red/Black）
  * - Position 表示棋子在棋盘上的坐标，行列从 0 开始，内部实现与坐标系紧密绑定
  * - Move 记录一次落子信息，包括起点、终点、走子的棋种以及吃子信息
- * - Board 保存当前局面的完整状态：棋子排布、轮到哪一方、历史记录、Zobrist 哈希量等
+ * - Board 保存当前局面的状态：棋子排布、轮到哪一方、增量评估值、Zobrist 哈希量等
+ * - GameHistory 记录对局历史局面哈希与将军标记，用于长将违例与重复判和
  *
  * 主要功能
  * - 初始化棋盘、从 FEN/类 FEN 字符串加载局面
- * - 移动的应用、撤销、以及是否为合法走法的判定
- * - 走法生成：使用 MVV/LVA (最有价值受害者/最无价值攻击者) 启发式排序
- * - 搜索算法：
- *   - 迭代深化 (Iterative Deepening)
- *   - PVS (Principal Variation Search) / Alpha-Beta 剪枝
- *   - 静态搜索 (Quiescence Search) 处理激烈交换
- *   - 置换表 (Transposition Table) 支持 Exact/Alpha/Beta 标志与 Mate 分数归一化，逻辑与 xq-web 对齐
- *   - 历史启发 (History Heuristic) 与 杀手走法 (Killer Heuristic)
+ * - 移动的应用、撤销、空着、以及合法/伪合法走法的判定
+ * - 走法生成：
+ *   - generate_move：生成伪合法走法（供搜索高效使用，未过滤送将/王见王）
+ *   - generate_legal_moves：生成严格合法走法（已过滤送将与王见王）
+ *   - generate_legal_moves_checked：结合历史记录过滤掉长将违例的合法走法
+ * - 重复与长将判定：
+ *   - check_repetition_for_move：区分单方长将（必须变着）、被迫应将（允许）与闲着/互将重复（判和）
  * - 评估函数：
  *   - 基于子力价值 (Material) 和 位置价值表 (Piece-Square Tables)
  *   - 价值表已与 xq-web 引擎完全同步
  * - Zobrist 哈希：包含棋子布局与当前回合方 (Turn) 信息
  *
- * 并发模型
- * - 使用 Rayon 线程池进行 AI 计算，避免阻塞 UI 线程
- *
  * 注意
  * - 本模块核心逻辑（搜索、评估、哈希）已与 xq-web (TypeScript) 版本高度对齐，以保证棋力表现
  */
-
-use std::vec;
 
 use crate::constant::{FEN_MAP, ZOBRIST_TABLE, ZOBRIST_TABLE_LOCK};
 
 pub const BOARD_WIDTH: i32 = 9;
 pub const BOARD_HEIGHT: i32 = 10;
+
+/// 象棋默认重复局面判罚阈值（同一局面累计出现 3 次触发）
+pub const DEFAULT_REPEAT_LIMIT: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Chess {
@@ -64,8 +62,8 @@ impl Chess {
     }
     pub fn chess_type(&self) -> Option<ChessType> {
         match self {
-            Chess::Black(ct) => Some(ct.to_owned()),
-            Chess::Red(ct) => Some(ct.to_owned()),
+            Chess::Black(ct) => Some(*ct),
+            Chess::Red(ct) => Some(*ct),
             Chess::None => None,
         }
     }
@@ -166,9 +164,9 @@ impl Player {
 /// 中国象棋中，轮到走棋的一方若无合法着法（被将死或困毙），该方告负。
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum GameResult {
-    /// 红方胜（黑方被将死或困毙）
+    /// 红方胜（黑方被将死、困毙或长将违例判负）
     RedWin,
-    /// 黑方胜（红方被将死或困毙）
+    /// 黑方胜（红方被将死、困毙或长将违例判负）
     BlackWin,
 }
 
@@ -180,6 +178,26 @@ impl GameResult {
             GameResult::BlackWin => Player::Black,
         }
     }
+}
+
+/// 重复局面判定结果
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RepetitionStatus {
+    /// 允许走子（未达重复阈值，或本方处于被迫应将状态）
+    Allowed,
+    /// 本方单方长将违例，禁止走这一步，必须变着
+    PerpetualCheckViolation,
+    /// 双方均未长将（闲着循环）或双方互将，达到重复次数，应判和棋
+    Draw,
+}
+
+/// 结合重复局面判定的终局结果
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RepetitionGameResult {
+    /// 分出胜负（将死 / 困毙 / 无非长将合法着法而判负）
+    Win(GameResult),
+    /// 重复局面和棋
+    Draw,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -223,9 +241,10 @@ pub struct Move {
     pub player: Player, // 玩家
     pub from: Position, // 起手位置
     pub to: Position,   // 落子位置
-    pub chess: Chess,   // 记录一下运的子，如果后面没用到就删了
+    pub chess: Chess,   // 所走棋子
     pub capture: Chess, // 这一步吃的子
 }
+
 impl Move {
     pub fn stay() -> Move {
         Move {
@@ -253,18 +272,26 @@ impl Move {
 impl From<&str> for Position {
     fn from(m: &str) -> Self {
         let mb = m.as_bytes();
+        assert!(
+            mb.len() >= 2
+                && (b'a'..=b'i').contains(&mb[0])
+                && (b'0'..=b'9').contains(&mb[1]),
+            "Invalid UCCI position string: {}",
+            m
+        );
         Position::new(
-            BOARD_HEIGHT - 1 - (mb[1] - '0' as u8) as i32,
-            (mb[0] - 'a' as u8) as i32,
+            BOARD_HEIGHT - 1 - (mb[1] - b'0') as i32,
+            (mb[0] - b'a') as i32,
         )
     }
 }
+
 impl ToString for Position {
     fn to_string(&self) -> String {
         format!(
             "{}{}",
-            char::from_u32((self.col as u8 + 'a' as u8) as u32).unwrap(),
-            char::from_u32(((BOARD_HEIGHT as u8 - 1 - self.row as u8) + '0' as u8) as u32).unwrap()
+            char::from_u32((self.col as u8 + b'a') as u32).unwrap(),
+            char::from_u32(((BOARD_HEIGHT as u8 - 1 - self.row as u8) + b'0') as u32).unwrap()
         )
     }
 }
@@ -286,6 +313,77 @@ pub struct Record {
 }
 
 #[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub mv: Move,
+    /// 走完 mv 之后，是否正在将军对方
+    pub is_check: bool,
+    /// 走完 mv 后的局面 Zobrist 哈希（含走棋方）
+    pub zobrist: u64,
+    pub zobrist_lock: u64,
+}
+
+/// 对局历史记录（供 UI 裁判、AI 根节点避让长将、以及悔棋使用）
+#[derive(Clone, Debug)]
+pub struct GameHistory {
+    pub initial_zobrist: u64,
+    pub initial_zobrist_lock: u64,
+    pub entries: Vec<HistoryEntry>,
+}
+
+impl GameHistory {
+    pub fn new(board: &Board) -> Self {
+        Self {
+            initial_zobrist: board.zobrist_value,
+            initial_zobrist_lock: board.zobrist_value_lock,
+            entries: Vec::new(),
+        }
+    }
+
+    /// 从初始棋盘和着法序列重建历史记录
+    pub fn from_moves(initial_board: &Board, moves: &[Move]) -> Self {
+        let mut board = initial_board.clone();
+        let mut history = Self::new(&board);
+        for mv in moves {
+            let normalized = board.normalize_move(mv);
+            board.do_move(&normalized);
+            history.push(normalized, &board);
+        }
+        history
+    }
+
+    /// 实际落子后调用（传入落子后的 board）
+    pub fn push(&mut self, mv: Move, board_after_move: &Board) {
+        let is_check = board_after_move.is_checked(board_after_move.turn);
+        self.entries.push(HistoryEntry {
+            mv,
+            is_check,
+            zobrist: board_after_move.zobrist_value,
+            zobrist_lock: board_after_move.zobrist_value_lock,
+        });
+    }
+
+    /// 悔棋回手时调用
+    pub fn pop(&mut self) -> Option<HistoryEntry> {
+        self.entries.pop()
+    }
+
+    /// 重新开始时清空历史
+    pub fn clear(&mut self, board: &Board) {
+        self.initial_zobrist = board.zobrist_value;
+        self.initial_zobrist_lock = board.zobrist_value_lock;
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Board {
     // 9×10的棋盘，红方在下，黑方在上
     pub chesses: [[Chess; BOARD_WIDTH as usize]; BOARD_HEIGHT as usize],
@@ -294,7 +392,7 @@ pub struct Board {
     pub zobrist_value_lock: u64,
     /// 选中的棋子位置
     pub select_pos: Position,
-    /// 评估值（红方）
+    /// 评估值（红方/黑方）
     pub vl_red: i32,
     pub vl_black: i32,
 }
@@ -304,9 +402,16 @@ pub fn in_board(pos: Position) -> bool {
     pos.row >= 0 && pos.row < BOARD_HEIGHT && pos.col >= 0 && pos.col < BOARD_WIDTH
 }
 
-// 棋子是否在玩家的楚河汉界以内
+// 棋子是否在玩家的楚河汉界以内（调用方需保证 row 在棋盘范围内）
 pub fn in_country(row: i32, player: Player) -> bool {
-    let base_row = if player == Player::Red { BOARD_HEIGHT - 1 } else { 0 };
+    if !(0..BOARD_HEIGHT).contains(&row) {
+        return false;
+    }
+    let base_row = if player == Player::Red {
+        BOARD_HEIGHT - 1
+    } else {
+        0
+    };
     (row - base_row).abs() < BOARD_HEIGHT / 2
 }
 
@@ -537,10 +642,10 @@ impl Board {
             vl_black: 0,
         };
         board.update_initial_values();
-        board.zobrist_value = ZOBRIST_TABLE.calc_chesses(&board.chesses, board.turn);
-        board.zobrist_value_lock = ZOBRIST_TABLE_LOCK.calc_chesses(&board.chesses, board.turn);
+        board.recalc_zobrist();
         board
     }
+
     pub fn empty() -> Self {
         Board {
             chesses: [[Chess::None; BOARD_WIDTH as usize]; BOARD_HEIGHT as usize],
@@ -552,44 +657,62 @@ impl Board {
             vl_black: 0,
         }
     }
+
     pub fn from_fen(fen: &str) -> Self {
         let mut board = Board::empty();
-        let mut parts = fen.split(" ");
-        let pos = parts.next().unwrap();
-        let mut i = 0;
-        for row in pos.split("/") {
+        let mut parts = fen.split_whitespace();
+        let pos = parts.next().unwrap_or("");
+        for (i, row) in pos.split('/').enumerate() {
+            if (i as i32) >= BOARD_HEIGHT {
+                break;
+            }
             let mut j = 0;
             for col in row.chars() {
-                if col.is_numeric() {
-                    j += col.to_digit(10).unwrap() as i32;
+                if j >= BOARD_WIDTH {
+                    break;
+                }
+                if let Some(d) = col.to_digit(10) {
+                    j += d as i32;
                 } else {
-                    if let Some(chess) = (FEN_MAP).get(&col) {
-                        board.set_chess(Position::new(i, j), chess.to_owned());
+                    if let Some(chess) = FEN_MAP.get(&col) {
+                        board.set_chess(Position::new(i as i32, j), *chess);
                     }
                     j += 1;
                 }
             }
-            i += 1;
         }
-        let turn = parts.next().unwrap();
-        if turn == "b" {
+        if let Some("b") = parts.next() {
             board.turn = Player::Black;
         }
-        board.zobrist_value = ZOBRIST_TABLE.calc_chesses(&board.chesses, board.turn);
-        board.zobrist_value_lock = ZOBRIST_TABLE_LOCK.calc_chesses(&board.chesses, board.turn);
-
+        board.recalc_zobrist();
         board.update_initial_values();
         board
     }
 
-    // 应用走子到棋盘，但不更新历史记录（用于临时模拟）
-    // 参数 m: 要应用的走子
+    // 根据当前局面全量刷新 Zobrist 哈希
+    pub fn recalc_zobrist(&mut self) {
+        self.zobrist_value = ZOBRIST_TABLE.calc_chesses(&self.chesses, self.turn);
+        self.zobrist_value_lock = ZOBRIST_TABLE_LOCK.calc_chesses(&self.chesses, self.turn);
+    }
+
+    // 按当前棋盘状态补齐走法的 player / chess / capture 字段
+    pub fn normalize_move(&self, m: &Move) -> Move {
+        Move {
+            player: self.turn,
+            from: m.from,
+            to: m.to,
+            chess: self.chess_at(m.from),
+            capture: self.chess_at(m.to),
+        }
+    }
+
+    // 将走子应用到棋盘并增量更新评估值与 Zobrist 哈希
+    // 注意：调用方需确保 m 的 player / chess / capture 与当前局面一致（可用 normalize_move 生成）
     pub fn apply_move(&mut self, m: &Move) {
         let chess = self.chess_at(m.from);
 
         // 增量更新评估值：移除起点的棋子价值
         self.update_value(m.player, m.from, chess, false);
-
         self.set_chess(m.from, Chess::None);
 
         // 如果有吃子，移除被吃棋子的价值
@@ -601,19 +724,19 @@ impl Board {
 
         // 增量更新评估值：添加终点的棋子价值
         self.update_value(m.player, m.to, chess, true);
-
         self.set_chess(m.to, chess);
+
         self.zobrist_value = ZOBRIST_TABLE.apply_move(self.zobrist_value, m);
         self.zobrist_value_lock = ZOBRIST_TABLE_LOCK.apply_move(self.zobrist_value_lock, m);
         self.turn = m.player.next();
     }
-    // 执行走子并更新历史记录（用于实际游戏）
-    // 参数 m: 要执行的走子
+
+    // 执行走子（历史记录请通过 GameHistory::push 维护）
     pub fn do_move(&mut self, m: &Move) {
         self.apply_move(m);
     }
-    // 撤销走子并恢复历史记录（用于回溯）
-    // 参数 m: 要撤销的走子
+
+    // 撤销走子并增量恢复棋盘、评估值与 Zobrist 哈希
     pub fn undo_move(&mut self, m: &Move) {
         let chess = self.chess_at(m.to);
 
@@ -635,46 +758,139 @@ impl Board {
         self.turn = m.player;
     }
 
-    // 执行空着 (Null Move)：只交换走棋方
+    // 执行空着 (Null Move)：交换走棋方并同步更新 Zobrist 哈希
     pub fn do_null_move(&mut self) {
         self.turn = self.turn.next();
+        self.recalc_zobrist();
     }
 
-    // 撤销空着
+    // 撤销空着：恢复走棋方并同步恢复 Zobrist 哈希
     pub fn undo_null_move(&mut self) {
         self.turn = self.turn.next();
+        self.recalc_zobrist();
     }
 
-    // 判断当前局面是否适合使用 null move
-    // 当己方子力足够时才使用 (避免残局中误判)
+    // 检查当前局面在给定历史哈希栈中是否已重复至少 threshold 次
+    pub fn is_repetition(&self, history_zobrist: &[u64], threshold: usize) -> bool {
+        let count = history_zobrist
+            .iter()
+            .filter(|&&h| h == self.zobrist_value)
+            .count();
+        count >= threshold
+    }
+
+    /// 判断当前玩家走 `mv` 是否触发重复局面 / 长将违例
+    /// - `repeat_limit`: 触发判定的局面累计出现次数，象棋常规为 `DEFAULT_REPEAT_LIMIT` (3)
+    pub fn check_repetition_for_move(
+        &self,
+        history: &GameHistory,
+        mv: &Move,
+        repeat_limit: usize,
+    ) -> RepetitionStatus {
+        let complete_mv = self.normalize_move(mv);
+        let mut next_board = self.clone();
+        next_board.apply_move(&complete_mv);
+
+        let target_zobrist = next_board.zobrist_value;
+        let target_lock = next_board.zobrist_value_lock;
+        let next_is_check = next_board.is_checked(next_board.turn);
+
+        let mut prior_count = 0usize;
+        let mut last_match_start: Option<usize> = None;
+
+        if history.initial_zobrist == target_zobrist
+            && history.initial_zobrist_lock == target_lock
+        {
+            prior_count += 1;
+            last_match_start = Some(0);
+        }
+
+        for (idx, entry) in history.entries.iter().enumerate() {
+            if entry.zobrist == target_zobrist && entry.zobrist_lock == target_lock {
+                prior_count += 1;
+                last_match_start = Some(idx + 1);
+            }
+        }
+
+        // 加上本次走子共出现 prior_count + 1 次，未达阈值则正常允许
+        if prior_count + 1 < repeat_limit {
+            return RepetitionStatus::Allowed;
+        }
+
+        // 取出最近一个完整循环周期 [cycle_start..] + 当前候选着法
+        let cycle_start = last_match_start.unwrap_or(0);
+        let mover = self.turn;
+        let opponent = mover.next();
+
+        let mut mover_has_move = true; // 包含当前候选着法
+        let mut mover_all_check = next_is_check;
+        let mut opp_has_move = false;
+        let mut opp_all_check = true;
+
+        for entry in &history.entries[cycle_start..] {
+            if entry.mv.player == mover {
+                mover_has_move = true;
+                if !entry.is_check {
+                    mover_all_check = false;
+                }
+            } else if entry.mv.player == opponent {
+                opp_has_move = true;
+                if !entry.is_check {
+                    opp_all_check = false;
+                }
+            }
+        }
+
+        let mover_perpetual_check = mover_has_move && mover_all_check;
+        let opp_perpetual_check = opp_has_move && opp_all_check;
+
+        if mover_perpetual_check && !opp_perpetual_check {
+            // 仅本方在长将（对方在应将）：本方违例，必须变着
+            RepetitionStatus::PerpetualCheckViolation
+        } else if !mover_perpetual_check && opp_perpetual_check {
+            // 对方在长将、本方只是被迫应将：完全允许，不限制应将方
+            RepetitionStatus::Allowed
+        } else {
+            // 双方均非长将（闲着循环）或双方互相长将：判和
+            RepetitionStatus::Draw
+        }
+    }
+
+    /// 生成排除「长将违例」后的严格合法走法（供 UI 提示与 AI 根节点选步）
+    pub fn generate_legal_moves_checked(
+        &mut self,
+        history: &GameHistory,
+        repeat_limit: usize,
+    ) -> Vec<(Move, RepetitionStatus)> {
+        self.generate_legal_moves(false)
+            .into_iter()
+            .filter_map(|m| {
+                let status = self.check_repetition_for_move(history, &m, repeat_limit);
+                if status == RepetitionStatus::PerpetualCheckViolation {
+                    None
+                } else {
+                    Some((m, status))
+                }
+            })
+            .collect()
+    }
 
     pub fn get_player_score(&self, player: Player) -> i32 {
         let mut score = 0;
         for i in 0..BOARD_HEIGHT as usize {
             for j in 0..BOARD_WIDTH as usize {
-                let chess = self.chess_at(Position::new(i as i32, j as i32));
+                let pos = Position::new(i as i32, j as i32);
+                let chess = self.chess_at(pos);
                 if chess.belong_to(player) {
                     if let Some(ct) = chess.chess_type() {
-                        let pos = if player == Player::Black {
-                            Position::new(i as i32, j as i32).flip()
-                        } else {
-                            Position::new(i as i32, j as i32)
-                        };
-                        score += match ct {
-                            ChessType::King => KING_VALUE_TABLE[pos.row as usize][pos.col as usize],
-                            ChessType::Advisor => ADVISOR_VALUE_TABLE[pos.row as usize][pos.col as usize],
-                            ChessType::Bishop => BISHOP_VALUE_TABLE[pos.row as usize][pos.col as usize],
-                            ChessType::Knight => KNIGHT_VALUE_TABLE[pos.row as usize][pos.col as usize],
-                            ChessType::Rook => ROOK_VALUE_TABLE[pos.row as usize][pos.col as usize],
-                            ChessType::Cannon => CANNON_VALUE_TABLE[pos.row as usize][pos.col as usize],
-                            ChessType::Pawn => PAWN_VALUE_TABLE[pos.row as usize][pos.col as usize],
-                        };
+                        score += self.get_chess_value(pos, ct, player);
                     }
                 }
             }
         }
         score
     }
+
     pub fn chess_at(&self, pos: Position) -> Chess {
         if in_board(pos) {
             self.chesses[pos.row as usize][pos.col as usize]
@@ -682,33 +898,35 @@ impl Board {
             Chess::None
         }
     }
+
     pub fn set_chess(&mut self, pos: Position, chess: Chess) {
-        self.chesses[pos.row as usize][pos.col as usize] = chess;
+        if in_board(pos) {
+            self.chesses[pos.row as usize][pos.col as usize] = chess;
+        }
     }
-    pub fn has_chess_between(&self, posa: Position, posb: Position) -> bool {
+
+    pub fn count_chess_between(&self, posa: Position, posb: Position) -> i32 {
+        let mut count = 0;
         if posa.row == posb.row {
-            for j in posa.col.min(posb.col) + 1..posb.col.max(posa.col) {
-                if self
-                    .chess_at(Position::new(posa.row, j))
-                    .chess_type()
-                    .is_some()
-                {
-                    return true;
+            for j in (posa.col.min(posb.col) + 1)..posb.col.max(posa.col) {
+                if self.chess_at(Position::new(posa.row, j)) != Chess::None {
+                    count += 1;
                 }
             }
         } else if posa.col == posb.col {
-            for i in posa.row.min(posb.row) + 1..posb.row.max(posa.row) {
-                if self
-                    .chess_at(Position::new(i, posa.col))
-                    .chess_type()
-                    .is_some()
-                {
-                    return true;
+            for i in (posa.row.min(posb.row) + 1)..posb.row.max(posa.row) {
+                if self.chess_at(Position::new(i, posa.col)) != Chess::None {
+                    count += 1;
                 }
             }
         }
-        return false;
+        count
     }
+
+    pub fn has_chess_between(&self, posa: Position, posb: Position) -> bool {
+        self.count_chess_between(posa, posb) > 0
+    }
+
     pub fn king_position(&self, player: Player) -> Option<Position> {
         if player == Player::Black {
             for i in 0..3 {
@@ -729,70 +947,37 @@ impl Board {
         }
         None
     }
+
     pub fn king_eye_to_eye(&self) -> bool {
-        let posa = if let Some(pos) = self.king_position(Player::Red) {
-            pos
-        } else {
-            return false;
+        let posa = match self.king_position(Player::Red) {
+            Some(pos) => pos,
+            None => return false,
         };
-        let posb = if let Some(pos) = self.king_position(Player::Black) {
-            pos
-        } else {
-            return false;
+        let posb = match self.king_position(Player::Black) {
+            Some(pos) => pos,
+            None => return false,
         };
-        if posa.col == posb.col {
-            !self.has_chess_between(posa, posb)
-        } else {
-            false
-        }
+        posa.col == posb.col && !self.has_chess_between(posa, posb)
     }
 
-    // 检查走子是否合法（包括规则和将军检查）
-    // 参数 m: 要检查的走子
-    // 返回: true 如果合法，否则 false
+    // 检查走子是否完全合法（包括棋种规则、不送将、不王见王）
+    // 即使外部传入的 Move 中 player/chess/capture 未填准确，也会按当前局面校正后校验
     pub fn is_move_legal(&self, m: &Move) -> bool {
-        let chess = self.chess_at(m.from);
-
-        // 1. 检查当前走棋方是否拥有该棋
-        if !chess.belong_to(self.turn) {
+        if !self.is_valid_move(m) {
             return false;
         }
 
-        // 2. 目标格子若有同色棋子则不可走
-        if self.chess_at(m.to).belong_to(self.turn) {
-            return false;
-        }
-
-        // 3. 根据棋种判定走法是否合法
-        if let Some(ct) = chess.chess_type() {
-            if !self.is_move_valid_for_chess_type(ct, m.from, m.to) {
-                return false;
-            }
-        } else {
-            // 起手位置无棋子
-            return false;
-        }
-
-        // 4. 走子后是否将军，若将军则不合法
         let mut temp_board = self.clone();
-        // capture 字段在外部来源时可能不可靠，这里构造一个完整走法
-        let mut complete_move = m.clone();
-        complete_move.capture = temp_board.chess_at(m.to);
-
+        let complete_move = temp_board.normalize_move(m);
         temp_board.apply_move(&complete_move);
-        if temp_board.is_checked(self.turn) {
-            return false;
-        }
-
-        true
+        !temp_board.is_checked(self.turn)
     }
 
     // 当前走棋方是否还存在至少一个合法着法
-    // （合法 = 走子符合规则，且走完后本方不被将军）
+    // （合法 = 走子符合规则，且走完后本方不被将军、不王见王）
     pub fn has_legal_move(&self) -> bool {
         let mut board = self.clone();
         let turn = board.turn;
-        // generate_move 生成伪合法着法，逐一试走后检查本方是否被将
         let moves = board.generate_move(false);
         for m in moves {
             board.apply_move(&m);
@@ -803,6 +988,21 @@ impl Board {
             }
         }
         false
+    }
+
+    // 生成当前玩家的所有严格合法走子（已过滤送将与王见王）
+    pub fn generate_legal_moves(&mut self, capture_only: bool) -> Vec<Move> {
+        let turn = self.turn;
+        let pseudo_moves = self.generate_move(capture_only);
+        let mut legal_moves = Vec::with_capacity(pseudo_moves.len());
+        for m in pseudo_moves {
+            self.apply_move(&m);
+            if !self.is_checked(turn) {
+                legal_moves.push(m);
+            }
+            self.undo_move(&m);
+        }
+        legal_moves
     }
 
     // 判断当前局面是否已分出胜负
@@ -818,6 +1018,22 @@ impl Board {
         }
     }
 
+    /// 结合历史记录判断当前局面是否已终局（含长将违例无可走而判负）
+    pub fn game_result_with_repetition(
+        &mut self,
+        history: &GameHistory,
+        repeat_limit: usize,
+    ) -> Option<RepetitionGameResult> {
+        if self.generate_legal_moves_checked(history, repeat_limit).is_empty() {
+            let win = match self.turn {
+                Player::Red => GameResult::BlackWin,
+                Player::Black => GameResult::RedWin,
+            };
+            return Some(RepetitionGameResult::Win(win));
+        }
+        None
+    }
+
     // 当前走棋方是否被将死（无合法着法，且正被将军）
     // 用于区分「将死」与「困毙」，困毙时本方未被将但仍无着可走
     pub fn is_checkmate(&self) -> bool {
@@ -825,43 +1041,36 @@ impl Board {
     }
 
     fn is_move_valid_for_chess_type(&self, ct: ChessType, from: Position, to: Position) -> bool {
-        if !in_board(to) {
+        if !in_board(to) || from == to {
             return false;
         }
+        let row_diff = (from.row - to.row).abs();
+        let col_diff = (from.col - to.col).abs();
+
         match ct {
-            ChessType::King => (from.row - to.row).abs() + (from.col - to.col).abs() == 1 && in_palace(to, self.turn),
-            ChessType::Advisor => {
-                (from.row - to.row).abs() == 1 && (from.col - to.col).abs() == 1 && in_palace(to, self.turn)
-            }
+            ChessType::King => row_diff + col_diff == 1 && in_palace(to, self.turn),
+            ChessType::Advisor => row_diff == 1 && col_diff == 1 && in_palace(to, self.turn),
             ChessType::Bishop => {
-                (from.row - to.row).abs() == 2
-                    && (from.col - to.col).abs() == 2
+                row_diff == 2
+                    && col_diff == 2
                     && in_country(to.row, self.turn)
-                    && self.chess_at(Position::new((from.row + to.row) / 2, (from.col + to.col) / 2)) == Chess::None
+                    && self.chess_at(Position::new((from.row + to.row) / 2, (from.col + to.col) / 2))
+                        == Chess::None
             }
             ChessType::Knight => {
-                let row_diff = (from.row - to.row).abs();
-                let col_diff = (from.col - to.col).abs();
-                if !((row_diff == 1 && col_diff == 2) || (row_diff == 2 && col_diff == 1)) {
-                    return false;
-                }
-
-                if row_diff == 2 {
-                    // 跳马：中间是否有阻挡
-                    if self.chess_at(Position::new((from.row + to.row) / 2, from.col)) != Chess::None {
-                        return false;
-                    }
+                if row_diff == 2 && col_diff == 1 {
+                    self.chess_at(Position::new((from.row + to.row) / 2, from.col)) == Chess::None
+                } else if row_diff == 1 && col_diff == 2 {
+                    self.chess_at(Position::new(from.row, (from.col + to.col) / 2)) == Chess::None
                 } else {
-                    // 跳马：横向阻挡
-                    if self.chess_at(Position::new(from.row, (from.col + to.col) / 2)) != Chess::None {
-                        return false;
-                    }
+                    false
                 }
-                true
             }
-            ChessType::Rook => (from.row == to.row || from.col == to.col) && !self.has_chess_between(from, to),
+            ChessType::Rook => {
+                (row_diff == 0 || col_diff == 0) && !self.has_chess_between(from, to)
+            }
             ChessType::Cannon => {
-                if from.row == to.row || from.col == to.col {
+                if row_diff == 0 || col_diff == 0 {
                     if self.chess_at(to) == Chess::None {
                         !self.has_chess_between(from, to)
                     } else {
@@ -872,72 +1081,18 @@ impl Board {
                 }
             }
             ChessType::Pawn => {
-                // 兵/卒的推进规则
-                let forward_ok = if self.turn == Player::Red {
-                    to.row == from.row - 1 && to.col == from.col
+                let forward = if self.turn == Player::Red { -1 } else { 1 };
+                if to.row == from.row + forward && col_diff == 0 {
+                    true
                 } else {
-                    to.row == from.row + 1 && to.col == from.col
-                };
-                if in_country(from.row, self.turn) {
-                    forward_ok
-                } else {
-                    let side_ok = from.row == to.row && (from.col - to.col).abs() == 1;
-                    forward_ok || side_ok
+                    !in_country(from.row, self.turn) && row_diff == 0 && col_diff == 1
                 }
             }
         }
     }
 
-    pub fn count_chess_between(&self, posa: Position, posb: Position) -> i32 {
-        let mut count = 0;
-        if posa.row == posb.row {
-            for j in posa.col.min(posb.col) + 1..posb.col.max(posa.col) {
-                if self
-                    .chess_at(Position::new(posa.row, j))
-                    .chess_type()
-                    .is_some()
-                {
-                    count += 1;
-                }
-            }
-        } else if posa.col == posb.col {
-            for i in posa.row.min(posb.row) + 1..posb.row.max(posa.row) {
-                if self
-                    .chess_at(Position::new(i, posa.col))
-                    .chess_type()
-                    .is_some()
-                {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    fn count_chess(&self, from: Position, to: Position) -> i32 {
-        let mut count = 0;
-        if from.row == to.row {
-            let min = from.col.min(to.col) + 1;
-            let max = from.col.max(to.col);
-            for c in min..max {
-                if self.chess_at(Position::new(from.row, c)) != Chess::None {
-                    count += 1;
-                }
-            }
-        } else {
-            let min = from.row.min(to.row) + 1;
-            let max = from.row.max(to.row);
-            for r in min..max {
-                if self.chess_at(Position::new(r, from.col)) != Chess::None {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    // Check if a move is valid (Pseudo-legal)
-    // Does not check if the king is left in check
+    // 检查走子是否符合伪合法规则 (Pseudo-legal)
+    // 不检查走子后本方是否被将军或王见王
     pub fn is_valid_move(&self, mv: &Move) -> bool {
         let from = mv.from;
         let to = mv.to;
@@ -951,125 +1106,65 @@ impl Board {
             return false;
         }
 
-        let to_chess = self.chess_at(to);
-        if to_chess.belong_to(self.turn) {
+        if self.chess_at(to).belong_to(self.turn) {
             return false;
         }
 
-        let row_diff = (to.row - from.row).abs();
-        let col_diff = (to.col - from.col).abs();
-
-        if let Some(ct) = from_chess.chess_type() {
-            match ct {
-                ChessType::King => in_palace(to, self.turn) && (row_diff + col_diff == 1),
-                ChessType::Advisor => in_palace(to, self.turn) && (row_diff == 1 && col_diff == 1),
-                ChessType::Bishop => {
-                    in_country(to.row, self.turn)
-                        && row_diff == 2
-                        && col_diff == 2
-                        && self.chess_at(Position::new((from.row + to.row) / 2, (from.col + to.col) / 2)) == Chess::None
-                }
-                ChessType::Knight => {
-                    if row_diff == 1 && col_diff == 2 {
-                        self.chess_at(Position::new(from.row, (from.col + to.col) / 2)) == Chess::None
-                    } else if row_diff == 2 && col_diff == 1 {
-                        self.chess_at(Position::new((from.row + to.row) / 2, from.col)) == Chess::None
-                    } else {
-                        false
-                    }
-                }
-                ChessType::Rook => {
-                    if row_diff == 0 || col_diff == 0 {
-                        self.count_chess(from, to) == 0
-                    } else {
-                        false
-                    }
-                }
-                ChessType::Cannon => {
-                    if row_diff == 0 || col_diff == 0 {
-                        let count = self.count_chess(from, to);
-                        if to_chess == Chess::None {
-                            count == 0
-                        } else {
-                            count == 1
-                        }
-                    } else {
-                        false
-                    }
-                }
-                ChessType::Pawn => {
-                    let forward = if self.turn == Player::Red { -1 } else { 1 };
-                    if to.row == from.row + forward && col_diff == 0 {
-                        true
-                    } else {
-                        if !in_country(from.row, self.turn) && row_diff == 0 && col_diff == 1 {
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                }
-            }
-        } else {
-            false
+        match from_chess.chess_type() {
+            Some(ct) => self.is_move_valid_for_chess_type(ct, from, to),
+            None => false,
         }
     }
 
     pub fn is_checked(&self, player: Player) -> bool {
-        let position_base = if let Some(pos) = self.king_position(player) {
-            pos
-        } else {
-            return true;
+        let position_base = match self.king_position(player) {
+            Some(pos) => pos,
+            None => return true,
         };
 
         // 是否被炮将军
         let targets = self.generate_move_for_chess_type(ChessType::Cannon, position_base);
         for pos in targets {
-            if self.chess_at(pos).belong_to(player.next()) {
-                if let Some(ChessType::Cannon) = self.chess_at(pos).chess_type() {
-                    return true;
-                }
-            }
-        }
-        // 是否被车将军
-        let targets = self.generate_move_for_chess_type(ChessType::Rook, position_base);
-        for pos in targets {
-            if self.chess_at(pos).belong_to(player.next()) {
-                if let Some(ChessType::Rook) = self.chess_at(pos).chess_type() {
-                    return true;
-                }
+            if self.chess_at(pos).belong_to(player.next())
+                && self.chess_at(pos).chess_type() == Some(ChessType::Cannon)
+            {
+                return true;
             }
         }
 
-        // 是否被马将军
-        // 关键：马腿贴着「马」本身，而不是贴着帅。能攻击到帅的 8 个马位，
-        // 其马腿恰好落在帅的四个斜向邻格上，按此分组判断是否被挡。
-        let mut targets = vec![];
-        // 左上马腿 (r-1,c-1)：对应马位 (r-2,c-1) 与 (r-1,c-2)
+        // 是否被车将军
+        let targets = self.generate_move_for_chess_type(ChessType::Rook, position_base);
+        for pos in targets {
+            if self.chess_at(pos).belong_to(player.next())
+                && self.chess_at(pos).chess_type() == Some(ChessType::Rook)
+            {
+                return true;
+            }
+        }
+
+        // 是否被马将军：能攻击到帅的 8 个马位，其马腿落在帅的四个斜向邻格上
+        let mut targets = Vec::with_capacity(8);
         if self.chess_at(position_base.up(1).left(1)) == Chess::None {
             targets.push(position_base.up(2).left(1));
             targets.push(position_base.up(1).left(2));
         }
-        // 右上马腿 (r-1,c+1)：对应马位 (r-2,c+1) 与 (r-1,c+2)
         if self.chess_at(position_base.up(1).right(1)) == Chess::None {
             targets.push(position_base.up(2).right(1));
             targets.push(position_base.up(1).right(2));
         }
-        // 左下马腿 (r+1,c-1)：对应马位 (r+2,c-1) 与 (r+1,c-2)
         if self.chess_at(position_base.down(1).left(1)) == Chess::None {
             targets.push(position_base.down(2).left(1));
             targets.push(position_base.down(1).left(2));
         }
-        // 右下马腿 (r+1,c+1)：对应马位 (r+2,c+1) 与 (r+1,c+2)
         if self.chess_at(position_base.down(1).right(1)) == Chess::None {
             targets.push(position_base.down(2).right(1));
             targets.push(position_base.down(1).right(2));
         }
         for pos in targets {
-            if self.chess_at(pos).belong_to(player.next()) {
-                if let Some(ChessType::Knight) = self.chess_at(pos).chess_type() {
-                    return true;
-                }
+            if self.chess_at(pos).belong_to(player.next())
+                && self.chess_at(pos).chess_type() == Some(ChessType::Knight)
+            {
+                return true;
             }
         }
 
@@ -1083,32 +1178,34 @@ impl Board {
                 position_base.down(1)
             },
         ] {
-            if self.chess_at(pos).belong_to(player.next()) {
-                if let Some(ChessType::Pawn) = self.chess_at(pos).chess_type() {
-                    return true;
-                }
+            if self.chess_at(pos).belong_to(player.next())
+                && self.chess_at(pos).chess_type() == Some(ChessType::Pawn)
+            {
+                return true;
             }
         }
-        return self.king_eye_to_eye();
+
+        self.king_eye_to_eye()
     }
-    pub fn generate_move_for_chess_type(&self, ct: ChessType, position_base: Position) -> Vec<Position> {
+
+    pub fn generate_move_for_chess_type(
+        &self,
+        ct: ChessType,
+        position_base: Position,
+    ) -> Vec<Position> {
         let mut targets = vec![];
         match ct {
             ChessType::King => {
-                targets.append(&mut vec![
-                    position_base.up(1),
-                    position_base.down(1),
-                    position_base.left(1),
-                    position_base.right(1),
-                ]);
+                targets.push(position_base.up(1));
+                targets.push(position_base.down(1));
+                targets.push(position_base.left(1));
+                targets.push(position_base.right(1));
             }
             ChessType::Advisor => {
-                targets.append(&mut vec![
-                    position_base.up(1).left(1),
-                    position_base.up(1).right(1),
-                    position_base.down(1).left(1),
-                    position_base.down(1).right(1),
-                ]);
+                targets.push(position_base.up(1).left(1));
+                targets.push(position_base.up(1).right(1));
+                targets.push(position_base.down(1).left(1));
+                targets.push(position_base.down(1).right(1));
             }
             ChessType::Bishop => {
                 if self.chess_at(position_base.up(1).left(1)) == Chess::None {
@@ -1125,26 +1222,14 @@ impl Board {
                 }
             }
             ChessType::Knight => {
-                if self.turn == Player::Red {
-                    if self.chess_at(position_base.up(1)) == Chess::None {
-                        targets.push(position_base.up(2).left(1));
-                        targets.push(position_base.up(2).right(1));
-                    }
-                    if self.chess_at(position_base.down(1)) == Chess::None {
-                        targets.push(position_base.down(2).left(1));
-                        targets.push(position_base.down(2).right(1));
-                    }
-                } else {
-                    if self.chess_at(position_base.down(1)) == Chess::None {
-                        targets.push(position_base.down(2).left(1));
-                        targets.push(position_base.down(2).right(1));
-                    }
-                    if self.chess_at(position_base.up(1)) == Chess::None {
-                        targets.push(position_base.up(2).left(1));
-                        targets.push(position_base.up(2).right(1));
-                    }
+                if self.chess_at(position_base.up(1)) == Chess::None {
+                    targets.push(position_base.up(2).left(1));
+                    targets.push(position_base.up(2).right(1));
                 }
-
+                if self.chess_at(position_base.down(1)) == Chess::None {
+                    targets.push(position_base.down(2).left(1));
+                    targets.push(position_base.down(2).right(1));
+                }
                 if self.chess_at(position_base.left(1)) == Chess::None {
                     targets.push(position_base.up(1).left(2));
                     targets.push(position_base.down(1).left(2));
@@ -1155,43 +1240,31 @@ impl Board {
                 }
             }
             ChessType::Rook => {
-                if self.turn == Player::Red {
-                    for delta in 1..(position_base.row + 1) {
-                        targets.push(position_base.up(delta));
-                        if self.chess_at(position_base.up(delta)) != Chess::None {
-                            break;
-                        }
-                    }
-                    for delta in 1..(BOARD_HEIGHT - position_base.row) {
-                        targets.push(position_base.down(delta));
-                        if self.chess_at(position_base.down(delta)) != Chess::None {
-                            break;
-                        }
-                    }
-                } else {
-                    for delta in 1..(position_base.row + 1) {
-                        targets.push(position_base.up(delta));
-                        if self.chess_at(position_base.up(delta)) != Chess::None {
-                            break;
-                        }
-                    }
-                    for delta in 1..(BOARD_HEIGHT - position_base.row) {
-                        targets.push(position_base.down(delta));
-                        if self.chess_at(position_base.down(delta)) != Chess::None {
-                            break;
-                        }
+                for delta in 1..(position_base.row + 1) {
+                    let pos = position_base.up(delta);
+                    targets.push(pos);
+                    if self.chess_at(pos) != Chess::None {
+                        break;
                     }
                 }
-
+                for delta in 1..(BOARD_HEIGHT - position_base.row) {
+                    let pos = position_base.down(delta);
+                    targets.push(pos);
+                    if self.chess_at(pos) != Chess::None {
+                        break;
+                    }
+                }
                 for delta in 1..(position_base.col + 1) {
-                    targets.push(position_base.left(delta));
-                    if self.chess_at(position_base.left(delta)) != Chess::None {
+                    let pos = position_base.left(delta);
+                    targets.push(pos);
+                    if self.chess_at(pos) != Chess::None {
                         break;
                     }
                 }
                 for delta in 1..(BOARD_WIDTH - position_base.col) {
-                    targets.push(position_base.right(delta));
-                    if self.chess_at(position_base.right(delta)) != Chess::None {
+                    let pos = position_base.right(delta);
+                    targets.push(pos);
+                    if self.chess_at(pos) != Chess::None {
                         break;
                     }
                 }
@@ -1199,53 +1272,57 @@ impl Board {
             ChessType::Cannon => {
                 let mut has_chess = false;
                 for delta in 1..(position_base.row + 1) {
+                    let pos = position_base.up(delta);
                     if !has_chess {
-                        if self.chess_at(position_base.up(delta)) != Chess::None {
+                        if self.chess_at(pos) != Chess::None {
                             has_chess = true;
                         } else {
-                            targets.push(position_base.up(delta));
+                            targets.push(pos);
                         }
-                    } else if self.chess_at(position_base.up(delta)) != Chess::None {
-                        targets.push(position_base.up(delta));
+                    } else if self.chess_at(pos) != Chess::None {
+                        targets.push(pos);
                         break;
                     }
                 }
                 let mut has_chess = false;
                 for delta in 1..(BOARD_HEIGHT - position_base.row) {
+                    let pos = position_base.down(delta);
                     if !has_chess {
-                        if self.chess_at(position_base.down(delta)) != Chess::None {
+                        if self.chess_at(pos) != Chess::None {
                             has_chess = true;
                         } else {
-                            targets.push(position_base.down(delta));
+                            targets.push(pos);
                         }
-                    } else if self.chess_at(position_base.down(delta)) != Chess::None {
-                        targets.push(position_base.down(delta));
+                    } else if self.chess_at(pos) != Chess::None {
+                        targets.push(pos);
                         break;
                     }
                 }
                 let mut has_chess = false;
                 for delta in 1..(position_base.col + 1) {
+                    let pos = position_base.left(delta);
                     if !has_chess {
-                        if self.chess_at(position_base.left(delta)) != Chess::None {
+                        if self.chess_at(pos) != Chess::None {
                             has_chess = true;
                         } else {
-                            targets.push(position_base.left(delta));
+                            targets.push(pos);
                         }
-                    } else if self.chess_at(position_base.left(delta)) != Chess::None {
-                        targets.push(position_base.left(delta));
+                    } else if self.chess_at(pos) != Chess::None {
+                        targets.push(pos);
                         break;
                     }
                 }
                 let mut has_chess = false;
                 for delta in 1..(BOARD_WIDTH - position_base.col) {
+                    let pos = position_base.right(delta);
                     if !has_chess {
-                        if self.chess_at(position_base.right(delta)) != Chess::None {
+                        if self.chess_at(pos) != Chess::None {
                             has_chess = true;
                         } else {
-                            targets.push(position_base.right(delta));
+                            targets.push(pos);
                         }
-                    } else if self.chess_at(position_base.right(delta)) != Chess::None {
-                        targets.push(position_base.right(delta));
+                    } else if self.chess_at(pos) != Chess::None {
+                        targets.push(pos);
                         break;
                     }
                 }
@@ -1257,7 +1334,7 @@ impl Board {
                     targets.push(position_base.right(1));
                 }
                 if self.turn == Player::Black {
-                    targets.push(position_base.down(1))
+                    targets.push(position_base.down(1));
                 } else {
                     targets.push(position_base.up(1));
                 }
@@ -1265,15 +1342,15 @@ impl Board {
         }
         targets
     }
-    // 生成当前玩家的所有合法走子
-    // 参数 capture_only: true 只生成吃子走子，false 生成所有走子
-    // 返回: 合法走子的向量，按优先级排序
+
+    // 生成当前玩家的伪合法走子（未过滤走后送将/王见王，供搜索引擎使用）
+    // 若需严格合法走子（如 UI 提示），请使用 generate_legal_moves
+    // 参数 capture_only: true 只生成吃子走子，false 生成所有伪合法走子
     pub fn generate_move(&mut self, capture_only: bool) -> Vec<Move> {
         let mut moves = vec![];
         for i in 0..BOARD_HEIGHT {
             for j in 0..BOARD_WIDTH {
                 let position_base = Position::new(i, j);
-                // 遍历每个行棋方的棋
                 let chess = self.chess_at(position_base);
                 if chess.belong_to(self.turn) {
                     if let Some(ct) = chess.chess_type() {
@@ -1297,10 +1374,11 @@ impl Board {
                             };
 
                             if valid {
-                                if !self.chess_at(target).belong_to(self.turn)
-                                    && (!capture_only || self.chess_at(target).chess_type().is_some())
+                                let target_chess = self.chess_at(target);
+                                if !target_chess.belong_to(self.turn)
+                                    && (!capture_only || target_chess.chess_type().is_some())
                                 {
-                                    moves.push(move_base.with_target(target, self.chess_at(target)));
+                                    moves.push(move_base.with_target(target, target_chess));
                                 }
                             }
                         }
@@ -1310,6 +1388,7 @@ impl Board {
         }
         moves
     }
+
     // 简单的评价函数，计算双方棋子的子力差（包括位置加成）
     // 参数 player: 当前评估的玩家
     // 返回: 评估分数，正数表示 player 优势
@@ -1323,7 +1402,11 @@ impl Board {
 
     // 计算单个棋子在特定位置的价值
     fn get_chess_value(&self, pos: Position, chess_type: ChessType, player: Player) -> i32 {
-        let pos = if player == Player::Black { pos.flip() } else { pos };
+        let pos = if player == Player::Black {
+            pos.flip()
+        } else {
+            pos
+        };
         match chess_type {
             ChessType::King => KING_VALUE_TABLE[pos.row as usize][pos.col as usize],
             ChessType::Advisor => ADVISOR_VALUE_TABLE[pos.row as usize][pos.col as usize],
@@ -1345,12 +1428,10 @@ impl Board {
                 } else {
                     self.vl_red -= val;
                 }
+            } else if is_add {
+                self.vl_black += val;
             } else {
-                if is_add {
-                    self.vl_black += val;
-                } else {
-                    self.vl_black -= val;
-                }
+                self.vl_black -= val;
             }
         }
     }
@@ -1361,9 +1442,10 @@ impl Board {
         self.vl_black = 0;
         for i in 0..BOARD_HEIGHT as usize {
             for j in 0..BOARD_WIDTH as usize {
-                let chess = self.chess_at(Position::new(i as i32, j as i32));
+                let pos = Position::new(i as i32, j as i32);
+                let chess = self.chess_at(pos);
                 if let Some(player) = chess.player() {
-                    self.update_value(player, Position::new(i as i32, j as i32), chess, true);
+                    self.update_value(player, pos, chess, true);
                 }
             }
         }
@@ -1380,31 +1462,270 @@ mod tests {
         for _ in 0..1_000 {
             board.generate_move(false);
         }
-        assert_eq!(Board::init().generate_move(false).len(), 5 + 24 + 4 + 4 + 4 + 2 + 1);
+        assert_eq!(
+            Board::init().generate_move(false).len(),
+            5 + 24 + 4 + 4 + 4 + 2 + 1
+        );
     }
+
     #[test]
     fn test_is_checked() {
-        let mut board = Board::init();
+        let board = Board::init();
         for _ in 0..10_000 {
-            board.is_checked(Player::Red);
+            assert!(!board.is_checked(Player::Red));
         }
-        assert_eq!(Board::init().generate_move(false).len(), 5 + 24 + 4 + 4 + 4 + 2 + 1);
+        assert_eq!(
+            Board::init().generate_move(false).len(),
+            5 + 24 + 4 + 4 + 4 + 2 + 1
+        );
     }
+
     #[test]
     fn test_move_and_unmove() {
         let mut board = Board::init();
+        let orig_zobrist = board.zobrist_value;
+        let orig_lock = board.zobrist_value_lock;
+        let orig_red = board.vl_red;
+        let orig_black = board.vl_black;
+
         for _i in 0..8_000 {
             let m = Move {
                 player: Player::Red,
-                from: Position::new(0, 0),
-                to: Position::new(1, 0),
+                from: Position::new(9, 0),
+                to: Position::new(8, 0),
                 chess: Chess::Red(ChessType::Rook),
                 capture: Chess::None,
             };
             board.apply_move(&m);
             board.undo_move(&m);
         }
-        assert_eq!(Board::init().generate_move(false).len(), 5 + 24 + 4 + 4 + 4 + 2 + 1);
+
+        assert_eq!(board.zobrist_value, orig_zobrist);
+        assert_eq!(board.zobrist_value_lock, orig_lock);
+        assert_eq!(board.vl_red, orig_red);
+        assert_eq!(board.vl_black, orig_black);
+        assert_eq!(board.turn, Player::Red);
+        assert_eq!(
+            Board::init().generate_move(false).len(),
+            5 + 24 + 4 + 4 + 4 + 2 + 1
+        );
+    }
+
+    #[test]
+    fn test_null_move_zobrist() {
+        let mut board = Board::init();
+        let orig_zobrist = board.zobrist_value;
+        let orig_lock = board.zobrist_value_lock;
+
+        board.do_null_move();
+        assert_eq!(board.turn, Player::Black);
+        assert_ne!(board.zobrist_value, orig_zobrist);
+        assert_eq!(
+            board.zobrist_value,
+            ZOBRIST_TABLE.calc_chesses(&board.chesses, Player::Black)
+        );
+        assert_eq!(
+            board.zobrist_value_lock,
+            ZOBRIST_TABLE_LOCK.calc_chesses(&board.chesses, Player::Black)
+        );
+
+        board.undo_null_move();
+        assert_eq!(board.turn, Player::Red);
+        assert_eq!(board.zobrist_value, orig_zobrist);
+        assert_eq!(board.zobrist_value_lock, orig_lock);
+    }
+
+    #[test]
+    fn test_generate_legal_moves_filters_illegal() {
+        // 红帅 (9,4)，黑帅 (0,4)，中间由红仕 (8,4) 挡住。
+        // 红仕若离开第4列会造成王见王；因此所有斜走都不合法，generate_legal_moves 应过滤掉这些走法。
+        let mut board = Board::from_fen("4k4/9/9/9/9/9/9/9/4A4/4K4 w - - 0 1");
+        let pseudo = board.generate_move(false);
+        let legal = board.generate_legal_moves(false);
+
+        assert!(pseudo.iter().any(|m| m.from == Position::new(8, 4)));
+        assert!(!legal.iter().any(|m| m.from == Position::new(8, 4)));
+        assert_eq!(legal.len(), 2);
+    }
+
+    #[test]
+    fn test_is_move_legal_with_incomplete_fields() {
+        let board = Board::from_fen("4k4/9/9/9/9/9/9/9/9/4K4 b - - 0 1");
+        let incomplete_valid = Move {
+            player: Player::Red, // 实际轮到 Black
+            from: Position::new(0, 4),
+            to: Position::new(0, 3),
+            chess: Chess::None,
+            capture: Chess::Red(ChessType::Rook),
+        };
+        assert!(board.is_move_legal(&incomplete_valid));
+
+        let stay_move = Move {
+            player: Player::Black,
+            from: Position::new(0, 4),
+            to: Position::new(0, 4),
+            chess: Chess::Black(ChessType::King),
+            capture: Chess::None,
+        };
+        assert!(!board.is_move_legal(&stay_move));
+    }
+
+    #[test]
+    fn test_repetition_check() {
+        let board = Board::init();
+        let history = vec![board.zobrist_value, 12345, board.zobrist_value];
+        assert!(board.is_repetition(&history, 2));
+        assert!(!board.is_repetition(&history, 3));
+    }
+
+    #[test]
+    fn test_screenshot_perpetual_check_rule() {
+        // 还原截图局面：红帅 e0，黑车 d0 将军，黑帅 d9
+        let mut board =
+            Board::from_fen("2bk1ab2/2N1a4/8n/p1p1n1p1p/1c7/2P6/P8/4B4/9/2BrKAR1c w - - 0 1");
+        let mut history = GameHistory::new(&board);
+
+        let e0e1 = board.normalize_move(&Move {
+            player: Player::Red,
+            from: Position::from("e0"),
+            to: Position::from("e1"),
+            chess: Chess::None,
+            capture: Chess::None,
+        });
+        // 红方全盘唯一合法走法就是 e0e1
+        assert_eq!(board.generate_legal_moves(false), vec![e0e1]);
+
+        // 模拟：红 e0e1 -> 黑 d0d1(将) -> 红 e1e0 -> 黑 d1d0(将) 循环两轮
+        for _ in 0..2 {
+            let mv_red_up = board.normalize_move(&Move {
+                player: Player::Red,
+                from: Position::from("e0"),
+                to: Position::from("e1"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            assert_eq!(
+                board.check_repetition_for_move(&history, &mv_red_up, DEFAULT_REPEAT_LIMIT),
+                RepetitionStatus::Allowed
+            );
+            board.do_move(&mv_red_up);
+            history.push(mv_red_up, &board);
+
+            let mv_black_up = board.normalize_move(&Move {
+                player: Player::Black,
+                from: Position::from("d0"),
+                to: Position::from("d1"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            board.do_move(&mv_black_up);
+            history.push(mv_black_up, &board);
+
+            let mv_red_down = board.normalize_move(&Move {
+                player: Player::Red,
+                from: Position::from("e1"),
+                to: Position::from("e0"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            assert_eq!(
+                board.check_repetition_for_move(&history, &mv_red_down, DEFAULT_REPEAT_LIMIT),
+                RepetitionStatus::Allowed
+            );
+            board.do_move(&mv_red_down);
+            history.push(mv_red_down, &board);
+
+            let mv_black_down = board.normalize_move(&Move {
+                player: Player::Black,
+                from: Position::from("d1"),
+                to: Position::from("d0"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            board.do_move(&mv_black_down);
+            history.push(mv_black_down, &board);
+        }
+
+        // 第 3 次轮到红方走 e0e1：红方是应将方，必须依然 Allowed
+        let red_evade = board.normalize_move(&e0e1);
+        assert_eq!(
+            board.check_repetition_for_move(&history, &red_evade, DEFAULT_REPEAT_LIMIT),
+            RepetitionStatus::Allowed
+        );
+        board.do_move(&red_evade);
+        history.push(red_evade, &board);
+
+        // 接下来轮到黑方第 3 次走 d0d1 长将：黑方触发 PerpetualCheckViolation，必须变着
+        let black_check_again = board.normalize_move(&Move {
+            player: Player::Black,
+            from: Position::from("d0"),
+            to: Position::from("d1"),
+            chess: Chess::None,
+            capture: Chess::None,
+        });
+        assert_eq!(
+            board.check_repetition_for_move(&history, &black_check_again, DEFAULT_REPEAT_LIMIT),
+            RepetitionStatus::PerpetualCheckViolation
+        );
+
+        // 对黑方过滤后，d0d1 不应再出现在允许的候选走法中
+        let black_allowed = board.generate_legal_moves_checked(&history, DEFAULT_REPEAT_LIMIT);
+        assert!(!black_allowed.iter().any(|(m, _)| *m == black_check_again));
+    }
+
+    #[test]
+    fn test_idle_repetition_draw() {
+        // 双方均未将军的闲着循环，第 3 次重复判 Draw（和棋），而非报错卡死
+        let mut board = Board::from_fen("4k4/9/9/9/9/9/9/9/9/R3K4 w - - 0 1");
+        let mut history = GameHistory::new(&board);
+
+        for round in 0..2 {
+            let r_up = board.normalize_move(&Move {
+                player: Player::Red,
+                from: Position::from("a0"),
+                to: Position::from("a1"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            board.do_move(&r_up);
+            history.push(r_up, &board);
+
+            let b_left = board.normalize_move(&Move {
+                player: Player::Black,
+                from: Position::from("e9"),
+                to: Position::from("d9"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            board.do_move(&b_left);
+            history.push(b_left, &board);
+
+            let r_down = board.normalize_move(&Move {
+                player: Player::Red,
+                from: Position::from("a1"),
+                to: Position::from("a0"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            board.do_move(&r_down);
+            history.push(r_down, &board);
+
+            let b_right = board.normalize_move(&Move {
+                player: Player::Black,
+                from: Position::from("d9"),
+                to: Position::from("e9"),
+                chess: Chess::None,
+                capture: Chess::None,
+            });
+            if round == 1 {
+                assert_eq!(
+                    board.check_repetition_for_move(&history, &b_right, DEFAULT_REPEAT_LIMIT),
+                    RepetitionStatus::Draw
+                );
+            }
+            board.do_move(&b_right);
+            history.push(b_right, &board);
+        }
     }
 
     #[test]
@@ -1417,7 +1738,7 @@ mod tests {
             chess: Chess::Red(ChessType::Rook),
             capture: Chess::None,
         });
-        for i in 0..10_000 {
+        for _ in 0..10_000 {
             board.evaluate(Player::Red);
         }
         assert_eq!(board.evaluate(Player::Red), 7);
@@ -1436,20 +1757,22 @@ mod tests {
     fn test_from_fen() {
         let fen = "rnb1kabnr/4a4/1c5c1/p1p3p2/4N4/8p/P1P3P1P/2C4C1/9/RNBAKAB1R w - - 0 1 moves e5d7";
         println!("{:?}", Board::from_fen(fen).chesses);
+        let board_no_turn = Board::from_fen("4k4/9/9/9/9/9/9/9/9/4K4");
+        assert_eq!(board_no_turn.turn, Player::Red);
     }
 
     #[test]
     fn test_knight_check_leg_blocked_false_positive() {
-        // 红帅在 (9,4)。黑马在 (8,2)：它走到 (9,4) 的马腿贴着马自身 = (8,3)。
-        // 在 (8,3) 放一个挡子 => 黑马实际上【不能】将军红帅。
-        // 注意 (9,3)（红帅左侧正邻格）保持为空。
-        // 黑帅放在 (0,3)，与红帅不同列，避免「飞将」干扰测试。
-        // 期望：is_checked(Red) == false。
-        // 旧代码用「红帅左邻格 (9,3) 是否空」当马腿判断，会误判为被将 => 本测试复现该 bug。
         let board = Board::from_fen("3k5/9/9/9/9/9/9/9/2np5/4K4 w - - 0 1");
-        assert_eq!(board.chess_at(Position::new(8, 2)), Chess::Black(ChessType::Knight));
-        assert_eq!(board.chess_at(Position::new(8, 3)), Chess::Black(ChessType::Pawn)); // 真正的马腿，被挡
-        assert_eq!(board.chess_at(Position::new(9, 3)), Chess::None); // 红帅左邻格为空
+        assert_eq!(
+            board.chess_at(Position::new(8, 2)),
+            Chess::Black(ChessType::Knight)
+        );
+        assert_eq!(
+            board.chess_at(Position::new(8, 3)),
+            Chess::Black(ChessType::Pawn)
+        );
+        assert_eq!(board.chess_at(Position::new(9, 3)), Chess::None);
         assert!(
             !board.is_checked(Player::Red),
             "黑马的马腿(8,3)被挡住，不应判定红帅被将"
@@ -1458,10 +1781,8 @@ mod tests {
 
     #[test]
     fn test_knight_check_real_positive() {
-        // 对照：同样黑马在 (8,2)，但马腿 (8,3) 为空 => 应判定红帅被将。
-        // 黑帅放在 (0,3) 与红帅不同列，确保这里是「马」将军而非「飞将」。
         let board = Board::from_fen("3k5/9/9/9/9/9/9/9/2n6/4K4 w - - 0 1");
-        assert_eq!(board.chess_at(Position::new(8, 3)), Chess::None); // 马腿为空
+        assert_eq!(board.chess_at(Position::new(8, 3)), Chess::None);
         assert!(
             board.is_checked(Player::Red),
             "黑马马腿畅通，应判定红帅被将"
@@ -1470,32 +1791,21 @@ mod tests {
 
     #[test]
     fn test_knight_check_all_four_legs() {
-        // 穷尽验证 is_checked 的马将军判断（四个方向）。
-        // 红帅固定在 (7,4)（红方九宫中心，四周留足空间容纳全部 8 个马位）。
-        // 黑帅固定在 (0,3)，与红帅不同列，避免「飞将」干扰。
-        // 能攻击红帅的 8 个黑马位置，按马腿归入四个方向，逐一验证：
-        //   马腿为空 => 判定被将；马腿被挡 => 不判被将。
         let king = Position::new(7, 4);
         let black_king = Position::new(0, 3);
 
-        // (马位, 该马的马腿) —— 四个方向各两个马位
         let cases = [
-            // 左上腿 (6,3)
             (Position::new(5, 3), Position::new(6, 3)),
             (Position::new(6, 2), Position::new(6, 3)),
-            // 右上腿 (6,5)
             (Position::new(5, 5), Position::new(6, 5)),
             (Position::new(6, 6), Position::new(6, 5)),
-            // 左下腿 (8,3)
             (Position::new(9, 3), Position::new(8, 3)),
             (Position::new(8, 2), Position::new(8, 3)),
-            // 右下腿 (8,5)
             (Position::new(9, 5), Position::new(8, 5)),
             (Position::new(8, 6), Position::new(8, 5)),
         ];
 
         for (horse, leg) in cases {
-            // 1) 马腿畅通：应判定被将
             let mut b = Board::empty();
             b.set_chess(king, Chess::Red(ChessType::King));
             b.set_chess(black_king, Chess::Black(ChessType::King));
@@ -1504,10 +1814,10 @@ mod tests {
             assert!(
                 b.is_checked(Player::Red),
                 "马位 {:?} 马腿 {:?} 畅通，应判定红帅被将",
-                horse, leg
+                horse,
+                leg
             );
 
-            // 2) 马腿被挡：不应判定被将（挡子用任意子，这里用红兵）
             let mut b2 = Board::empty();
             b2.set_chess(king, Chess::Red(ChessType::King));
             b2.set_chess(black_king, Chess::Black(ChessType::King));
@@ -1517,39 +1827,50 @@ mod tests {
             assert!(
                 !b2.is_checked(Player::Red),
                 "马位 {:?} 马腿 {:?} 被挡，不应判定红帅被将",
-                horse, leg
+                horse,
+                leg
             );
         }
     }
 
     #[test]
     fn test_knight_move_all_four_legs() {
-        // 穷尽验证走法生成里的蹩马腿（四个方向）。
-        // 红马在 (5,4)，逐一堵住四条马腿，验证对应方向的两个落点消失。
         let horse = Position::new(5, 4);
         let legs = [
-            (Position::new(4, 4), [Position::new(3, 3), Position::new(3, 5)]), // 上腿
-            (Position::new(6, 4), [Position::new(7, 3), Position::new(7, 5)]), // 下腿
-            (Position::new(5, 3), [Position::new(4, 2), Position::new(6, 2)]), // 左腿
-            (Position::new(5, 5), [Position::new(4, 6), Position::new(6, 6)]), // 右腿
+            (
+                Position::new(4, 4),
+                [Position::new(3, 3), Position::new(3, 5)],
+            ),
+            (
+                Position::new(6, 4),
+                [Position::new(7, 3), Position::new(7, 5)],
+            ),
+            (
+                Position::new(5, 3),
+                [Position::new(4, 2), Position::new(6, 2)],
+            ),
+            (
+                Position::new(5, 5),
+                [Position::new(4, 6), Position::new(6, 6)],
+            ),
         ];
 
         for (leg, blocked_targets) in legs {
             let mut b = Board::empty();
             b.set_chess(horse, Chess::Red(ChessType::Knight));
-            b.set_chess(leg, Chess::Red(ChessType::Pawn)); // 堵住这条腿
+            b.set_chess(leg, Chess::Red(ChessType::Pawn));
             b.turn = Player::Red;
             let targets = b.generate_move_for_chess_type(ChessType::Knight, horse);
             for t in blocked_targets {
                 assert!(
                     !targets.contains(&t),
                     "堵住马腿 {:?} 后，落点 {:?} 不应出现",
-                    leg, t
+                    leg,
+                    t
                 );
             }
         }
 
-        // 四条腿都不堵：8 个落点齐全
         let mut b = Board::empty();
         b.set_chess(horse, Chess::Red(ChessType::Knight));
         b.turn = Player::Red;
@@ -1570,27 +1891,15 @@ mod tests {
 
     #[test]
     fn test_knight_leg_blocked() {
-        // 红马在 (row=7,col=3)，红兵在正上方 (row=6,col=3) 堵住上方马腿
-        // 期望：马不能走到 (row=5,col=2) 和 (row=5,col=4)
-        // 可以走到 (row=8,col=2)、(row=8,col=4)（下方不被堵）
-        //          (row=6,col=1)、(row=8,col=1)（左方不被堵）
-        //          (row=6,col=5)、(row=8,col=5)（右方不被堵）
-        // FEN："3P5" at row6, "3N5" at row7
         let mut board = Board::from_fen("4k4/9/9/9/9/9/3P5/3N5/9/4K4 w - - 0 1");
         let horse_pos = Position::new(7, 3);
-        let chess = board.chess_at(horse_pos);
-        println!("horse at (7,3): {:?}", chess);
-        println!("blocker at (6,3): {:?}", board.chess_at(Position::new(6, 3)));
-
         let moves = board.generate_move(false);
         let horse_moves: Vec<Position> = moves
             .iter()
             .filter(|m| m.from == horse_pos)
             .map(|m| m.to)
             .collect();
-        println!("horse move targets: {:?}", horse_moves);
 
-        // 被堵住的两个格不应出现
         assert!(
             !horse_moves.contains(&Position::new(5, 2)),
             "上-左 (5,2) 不应可走（上方马腿被兵堵）"
@@ -1600,7 +1909,6 @@ mod tests {
             "上-右 (5,4) 不应可走（上方马腿被兵堵）"
         );
 
-        // is_move_legal 也应拒绝
         let m_blocked = Move {
             player: Player::Red,
             from: horse_pos,
@@ -1608,33 +1916,36 @@ mod tests {
             chess: Chess::Red(ChessType::Knight),
             capture: Chess::None,
         };
-        assert!(!board.is_move_legal(&m_blocked), "is_move_legal 应拒绝被蹩马腿的走法");
+        assert!(
+            !board.is_move_legal(&m_blocked),
+            "is_move_legal 应拒绝被蹩马腿的走法"
+        );
 
-        // 四个方向：左腿不被堵，右腿不被堵，下腿不被堵，均应存在
-        assert!(horse_moves.contains(&Position::new(6, 1)) || horse_moves.contains(&Position::new(8, 1)), "左腿方向应有合法走法");
-        assert!(horse_moves.contains(&Position::new(6, 5)) || horse_moves.contains(&Position::new(8, 5)), "右腿方向应有合法走法");
+        assert!(
+            horse_moves.contains(&Position::new(6, 1))
+                || horse_moves.contains(&Position::new(8, 1)),
+            "左腿方向应有合法走法"
+        );
+        assert!(
+            horse_moves.contains(&Position::new(6, 5))
+                || horse_moves.contains(&Position::new(8, 5)),
+            "右腿方向应有合法走法"
+        );
     }
 
     #[test]
     fn test_game_result() {
-        // 开局局面：对局进行中
         let board = Board::init();
         assert_eq!(board.game_result(), None);
         assert!(board.has_legal_move());
         assert!(!board.is_checkmate());
 
-        // 双车错杀：黑帅在 (row0,col4)。
-        // 红车1 在 (row0,col0) 沿第 0 行将军；红车2 在 (row1,col8) 封锁第 1 行。
-        // 黑帅三个可走格 (0,3)/(0,5)/(1,4) 均被控，轮到黑方走 => 被将死，红胜。
         let mate = Board::from_fen("R3k4/8R/9/9/9/9/9/9/9/3K5 b - - 0 1");
         assert!(mate.is_checked(Player::Black));
         assert!(!mate.has_legal_move());
         assert!(mate.is_checkmate());
         assert_eq!(mate.game_result(), Some(GameResult::RedWin));
 
-        // 困毙：轮到走棋方未被将军，但无任何合法着法，同样判负。
-        // 黑帅在 (row0,col3)，红车在 (row1,col4) 控制 (0,4)/(1,3)，
-        // 红帅在 (row9,col4) 避免照面；黑帅未被将军却无处可走 => 红胜。
         let stalemate = Board::from_fen("3k5/4R4/9/9/9/9/9/9/9/4K4 b - - 0 1");
         assert!(!stalemate.is_checked(Player::Black));
         assert!(!stalemate.has_legal_move());
@@ -1645,9 +1956,8 @@ mod tests {
     #[test]
     fn test_king_eye_to_eye() {
         let board = Board::from_fen("rnbakabnr/9/1c5c1/9/9/9/9/1C5C1/9/RNBAKABNR w - - 0 1");
-        println!("{:?}", board.chesses);
-        println!("{}", board.king_eye_to_eye());
+        assert!(!board.king_eye_to_eye());
         let board = Board::init();
-        println!("{}", board.king_eye_to_eye());
+        assert!(!board.king_eye_to_eye());
     }
 }
