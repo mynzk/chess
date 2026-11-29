@@ -1,0 +1,18 @@
+{
+  "name": "ts-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "crates/engine 的 TypeScript 等价移植（象棋 UCCI 引擎），用于与 Rust 版逐模块对照",
+  "scripts": {
+    "demo": "tsx src/main.ts --demo 5",
+    "ucci": "tsx src/main.ts",
+    "check": "tsc --noEmit",
+    "selftest": "tsx src/selftest.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.0",
+    "typescript": "^5.6.0"
+  }
+}
