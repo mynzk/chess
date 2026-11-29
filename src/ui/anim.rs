@@ -1,11 +1,11 @@
 use std::time::Instant;
 
-use engine::board::{Move, Player};
+use engine::board::Move;
 use gpui::*;
 
-use engine::rules::{MAX_MOVE_REPEAT, move_text};
+use engine::rules::move_text;
 
-use super::{ANIM_DURATION, AnimState, ChessView};
+use super::{ANIM_DURATION, AnimState, ChessView, GameMode};
 
 impl ChessView {
     pub fn ensure_anim_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -70,8 +70,22 @@ impl ChessView {
 
             cx.notify();
 
-            if self.game_over.is_none() && is_human_move {
-                self.trigger_ai(cx);
+            // 仅对本方着法做后续处理：人机下触发 AI 应手；联机下把着法发给对端
+            if is_human_move {
+                match self.mode {
+                    GameMode::HumanVsAi => {
+                        if self.game_over.is_none() {
+                            self.trigger_ai(cx);
+                        }
+                    }
+                    GameMode::NetworkPvp => {
+                        if let Some(tx) = &self.net_out {
+                            // 终局着法也要发送，让对端看到绝杀
+                            let _ = tx.try_send(format!("MOVE {}\n", move_text(&anim.mv)));
+                        }
+                    }
+                    GameMode::HumanVsHuman => {}
+                }
             }
         }
     }

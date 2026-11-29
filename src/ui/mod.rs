@@ -2,8 +2,11 @@ mod sound;
 mod anim;
 mod game;
 mod render;
+mod app;
 
 use sound::SoundEngine;
+
+pub use app::RootView;
 
 use std::{
     borrow::Cow,
@@ -47,12 +50,25 @@ pub struct AnimState {
     pub frame_scheduled: bool,
 }
 
+/// 对弈模式：人机对弈 / 本地双人 / 局域网联机
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GameMode {
+    /// 人机对弈：人类执一方，另一方由 AI 走棋
+    HumanVsAi,
+    /// 本地双人：同一设备上两名玩家轮流落子，不启用 AI
+    HumanVsHuman,
+    /// 局域网联机：本地只控制 `human_side` 一方，另一方着法经网络同步
+    NetworkPvp,
+}
+
 pub struct ChessView {
     pub game: Board,
     pub ui_search: SearchState,
     pub engine: UCCIEngine,
     pub ai_thinking: bool,
     pub human_side: Player,
+    /// 当前对弈模式（人机 / 人人）
+    pub mode: GameMode,
     pub anim: Option<AnimState>,
     pub game_over: Option<GameResult>,
     /// 提示信息（如重复着法警告）
@@ -63,6 +79,8 @@ pub struct ChessView {
     pub game_epoch: u64,
     pub sound: SoundEngine,
     pub in_check: bool,
+    /// 局域网联机时的出站通道：本方落子后把 `MOVE <iccs>` 行发给对端
+    pub net_out: Option<async_channel::Sender<String>>,
 }
 
 /// 严格沿用原版坐标系偏移，确保棋子落在 board.jpg 的交叉点上
@@ -80,6 +98,7 @@ impl ChessView {
             engine,
             ai_thinking: false,
             human_side: Player::Red,
+            mode: GameMode::HumanVsAi,
             anim: None,
             game_over: None,
             notice: None,
@@ -87,12 +106,33 @@ impl ChessView {
             game_epoch: 0,
             sound: SoundEngine::new(),
             in_check: false,
+            net_out: None,
         }
+    }
+
+    /// 构造一个局域网联机对局视图：本地只操控 `local_side` 一方
+    pub fn new_network(
+        game: Board,
+        engine: UCCIEngine,
+        local_side: Player,
+        net_out: async_channel::Sender<String>,
+    ) -> Self {
+        let mut view = Self::new(game, engine);
+        view.mode = GameMode::NetworkPvp;
+        view.human_side = local_side;
+        view.net_out = Some(net_out);
+        view
     }
 
     pub fn toggle_side(&mut self, cx: &mut Context<Self>) {
         let next_side = self.human_side.next();
         self.new_game(next_side, cx);
+    }
+
+    /// 棋盘是否需要翻转显示（人机对弈或联机对弈且本方执黑时翻转，使己方棋子位于下方）；
+    /// 本地双人始终保持红方在下的固定视角
+    pub fn board_flipped(&self) -> bool {
+        self.mode != GameMode::HumanVsHuman && self.human_side == Player::Black
     }
 
     pub fn new_game(&mut self, side: Player, cx: &mut Context<Self>) {
@@ -105,9 +145,11 @@ impl ChessView {
         self.game_over = None;
         self.notice = None;
         self.check_notice = None;
+        self.in_check = false;
         cx.notify();
 
-        if side == Player::Black {
+        // 仅人机对弈且人类执黑时，由 AI 先走红方第一手
+        if self.mode == GameMode::HumanVsAi && side == Player::Black {
             self.trigger_ai(cx);
         }
     }
@@ -116,18 +158,71 @@ impl ChessView {
         if self.anim.is_some() || self.ai_thinking {
             return;
         }
-        if self.game.turn == self.human_side {
-            if let Some(ai_move) = self.ui_search.move_history.last().cloned() {
-                self.ui_search.pop_move(&mut self.game, &ai_move);
+
+        match self.mode {
+            // 人人对弈：悔掉最近一手即可
+            GameMode::HumanVsHuman => {
+                if let Some(last) = self.ui_search.move_history.last().cloned() {
+                    self.ui_search.pop_move(&mut self.game, &last);
+                    self.game.select_pos = Position { row: -1, col: -1 };
+                    self.game_over = None;
+                    self.check_notice = None;
+                    self.in_check = self.game.is_checked(self.game.turn);
+                    cx.notify();
+                }
             }
-            if let Some(player_move) = self.ui_search.move_history.last().cloned() {
-                self.ui_search.pop_move(&mut self.game, &player_move);
+            // 人机对弈：悔掉 AI 一手 + 自己一手，回到自己可落子的局面
+            GameMode::HumanVsAi => {
+                if self.game.turn == self.human_side {
+                    if let Some(ai_move) = self.ui_search.move_history.last().cloned() {
+                        self.ui_search.pop_move(&mut self.game, &ai_move);
+                    }
+                    if let Some(player_move) = self.ui_search.move_history.last().cloned() {
+                        self.ui_search.pop_move(&mut self.game, &player_move);
+                    }
+                    self.game.select_pos = Position { row: -1, col: -1 };
+                    self.game_over = None;
+                    self.check_notice = None;
+                    self.in_check = self.game.is_checked(self.game.turn);
+                    cx.notify();
+                }
             }
+            // 联机对弈：悔棋需双方协调，暂不支持
+            GameMode::NetworkPvp => {}
+        }
+    }
+
+    /// 应用来自网络对端的一步棋（iccs 4 字符坐标，如 "b2e2"）：
+    /// 用本地棋盘重建并校验合法后，走动画（复用既有落子/音效/终局流程）
+    pub fn apply_remote_move(&mut self, iccs: &str, cx: &mut Context<Self>) {
+        if self.anim.is_some() || self.game_over.is_some() {
+            return;
+        }
+        let bytes = iccs.as_bytes();
+        if bytes.len() != 4 {
+            return;
+        }
+        // 校验格式 [a-i][0-9][a-i][0-9]，避免 Position::from 在非法输入时 panic
+        let ok = (b'a'..=b'i').contains(&bytes[0])
+            && bytes[1].is_ascii_digit()
+            && (b'a'..=b'i').contains(&bytes[2])
+            && bytes[3].is_ascii_digit();
+        if !ok {
+            return;
+        }
+
+        let from = Position::from(&iccs[0..2]);
+        let to = Position::from(&iccs[2..4]);
+        let m = self.game.normalize_move(&Move {
+            player: self.game.turn,
+            from,
+            to,
+            chess: self.game.chess_at(from),
+            capture: self.game.chess_at(to),
+        });
+        if self.game.is_move_legal(&m) {
             self.game.select_pos = Position { row: -1, col: -1 };
-            self.game_over = None;
-            self.check_notice = None;
-            self.in_check = self.game.is_checked(self.game.turn);
-            cx.notify();
+            self.start_anim(m, cx);
         }
     }
 
@@ -156,6 +251,10 @@ impl ChessView {
         } else {
             "执黑 (后手)"
         };
+        // 选边仅在人机对弈下有意义；联机/本地双人隐藏
+        let show_side_btn = self.mode == GameMode::HumanVsAi;
+        // 悔棋、重开仅本地可用；联机需双方协调，隐藏
+        let show_local_ctrl = self.mode != GameMode::NetworkPvp;
 
         div()
             .w(px(180.0))
@@ -248,7 +347,8 @@ impl ChessView {
                             .child(format!("黑: {}", black_lost)),
                     ),
             )
-            .child(
+            .children(show_side_btn.then(|| {
+                // 仅人机对弈下「执红 / 执黑」有意义
                 div()
                     .id("btn-side")
                     .h(px(40.0))
@@ -266,9 +366,9 @@ impl ChessView {
                     .child(side_label)
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.toggle_side(cx);
-                    })),
-            )
-            .child(
+                    }))
+            }))
+            .children(show_local_ctrl.then(|| {
                 div()
                     .id("btn-restart")
                     .h(px(40.0))
@@ -287,9 +387,9 @@ impl ChessView {
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         let side = this.human_side;
                         this.new_game(side, cx);
-                    })),
-            )
-            .child(
+                    }))
+            }))
+            .children(show_local_ctrl.then(|| {
                 div()
                     .id("btn-undo")
                     .h(px(40.0))
@@ -307,8 +407,8 @@ impl ChessView {
                     .child("悔棋回手")
                     .on_click(cx.listener(|this, _ev, _window, cx| {
                         this.undo(cx);
-                    })),
-            )
+                    }))
+            }))
             .child(
               div()
                   .id("btn-sound")

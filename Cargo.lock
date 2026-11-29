@@ -5608,7 +5608,10 @@ name = "ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-channel",
+ "async-net",
  "engine",
+ "futures-lite",
  "gpui-pre",
  "gpui-pre-platform",
  "mimalloc",

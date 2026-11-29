@@ -1,4 +1,3 @@
-use engine::{board, engine::UCCIEngine};
 use gpui::*;
 
 mod ui;
@@ -7,9 +6,6 @@ mod ui;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> anyhow::Result<()> {
-    let game = board::Board::init();
-    let engine = UCCIEngine::new(Some(engine::book_data()));
-
     gpui_platform::application()
         .with_assets(ui::ChessAssets)
         .run(move |cx: &mut App| {
@@ -21,8 +17,9 @@ fn main() -> anyhow::Result<()> {
             })
             .detach();
 
+            // 棋盘 521 + 侧栏 180 = 701 宽；对局顶部条 44 + 棋盘 577 = 621 高
             let win_w = ui::CHESS_BOARD_WIDTH as f32 + 180.0;
-            let win_h = ui::CHESS_BOARD_HEIGHT as f32;
+            let win_h = ui::CHESS_BOARD_HEIGHT as f32 + 44.0;
             let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
 
             cx.open_window(
@@ -34,7 +31,7 @@ fn main() -> anyhow::Result<()> {
                     }),
                     ..Default::default()
                 },
-                |_window, cx| cx.new(|_cx| ui::ChessView::new(game, engine)),
+                |_window, cx| cx.new(|cx| ui::RootView::new(cx)),
             )
             .expect("Failed to open window");
 

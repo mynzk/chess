@@ -1,6 +1,6 @@
 use engine::{
     board::{
-        Board, Chess, DEFAULT_REPEAT_LIMIT, GameHistory, HistoryEntry, Move, Player, Position,
+        Board, Chess, DEFAULT_REPEAT_LIMIT, GameHistory, HistoryEntry, Move, Position,
         RepetitionStatus,
     },
     rules::{count_repeat, move_text},
@@ -8,7 +8,7 @@ use engine::{
 };
 use gpui::*;
 
-use super::ChessView;
+use super::{ChessView, GameMode};
 
 /// 结合当前棋盘与历史着法列表，逆推重建完整的 GameHistory（同时兼容开局与残局 FEN）
 fn build_game_history(current_board: &Board, move_history: &[Move]) -> GameHistory {
@@ -111,12 +111,17 @@ impl ChessView {
             return;
         }
 
-        if self.game.turn != self.human_side {
+        // 本地双人：轮到谁谁都可落子；人机/联机：仅当轮到本方（human_side）时可落子
+        let can_control = match self.mode {
+            GameMode::HumanVsHuman => true,
+            GameMode::HumanVsAi | GameMode::NetworkPvp => self.game.turn == self.human_side,
+        };
+        if !can_control {
             return;
         }
 
         let raw_pos = Position::new(row, col);
-        let pos = if self.human_side == Player::Black {
+        let pos = if self.board_flipped() {
             raw_pos.flip()
         } else {
             raw_pos

@@ -7,7 +7,7 @@ impl Render for ChessView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_anim_frame(window, cx);
 
-        let flipped = self.human_side == Player::Black;
+        let flipped = self.board_flipped();
 
         div()
             .flex()

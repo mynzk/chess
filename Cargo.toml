@@ -16,6 +16,9 @@ engine = { path = "./crates/engine" }
 rayon = "1.11.0"
 mimalloc = "0.1.48"
 rodio = "0.23"
+async-net = "2.0.0"
+async-channel = "2.5.0"
+futures-lite = "2.6.1"
 
 
 [profile.release]
