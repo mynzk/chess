@@ -29,14 +29,14 @@ impl AssetSource for ChessAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         match path {
             "board.jpg" => Ok(Some(Cow::Borrowed(include_bytes!(
-                "../../resources/board.jpg"
+                "../../resources/board.png"
             )))),
             _ => Ok(None),
         }
     }
 
     fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
-        Ok(vec!["board.jpg".into()])
+        Ok(vec!["board.png".into()])
     }
 }
 

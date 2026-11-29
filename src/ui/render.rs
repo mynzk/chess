@@ -21,6 +21,7 @@ impl Render for ChessView {
                     .h(px(CHESS_BOARD_HEIGHT as f32))
                     // 1. 棋盘底图
                     .child(self.render_marble_board())
+                    //.child(img("board.png").absolute().inset_0().size_full())
                     // 2. 所有静止棋子
                     .children(self.render_all_pieces(flipped))
                     // 3. 上一步高亮圈（叠在棋盘与棋子外缘，确保起点和终点均可见）
